@@ -49,6 +49,7 @@ aurora-silicon/linux#4900 (compute pool fix, draft PR), omacom/linux-aurora#520
 | 0002 g15c-cluster-spill-groups-indirect | App indirect dispatch uses the native groups-mode launch (no helper kernel; **~2.7x faster per indirect dispatch**), plus a "cluster spill" no-op launch that worked around the post-kill state; `HK_G15_QUALIFY=sparse` |
 | 0003 g15c-drop-cluster-spill | Turns the cluster spill off again: the hangs it avoided were the post-kill state that kernel 0020 fixes. Small launches 8-42% faster, CTS unchanged |
 | 0004 g15c-strict-sparse-residency | G15C strict sparse residency for buffers (see below). Sparse is still only exposed with `HK_G15_QUALIFY=sparse` |
+| 0005 g15c-unbound-sparse-zero-page-ro | Unbound sparse buffer pages map the zero page read-only instead of nothing, so fixed-function units that fault on unmapped memory read zero; shader stores to them are still dropped |
 
 `packaging/mesa-aurora.PKGBUILD` shows how the series is built.
 
@@ -77,9 +78,14 @@ stores (compute, vertex, fragment) to an unmapped page read zero and are dropped
 without a fault (`tests/softfault/`), while the texture unit and the PBE fault.
 0004 leaves unbound pages of a sparse buffer's writable view unmapped, reads texel
 buffers through the read-only view (zero page for unbound pages), and fills sparse
-buffers with shader stores. Strict sparse cases: 36 pass / 3 fail (was 18 / 21);
-full sparse list 10944 pass / 5 fail; no regression in the 1/100 sample or the
-compute + geometry + tessellation lists.
+buffers with shader stores. A game then hit a fault from another fixed-function
+unit on an unmapped sparse page, so 0005 maps those pages to the zero page
+read-only instead: every unit can read it, and a shader store to a read-only page
+is dropped without a fault (measured the same way). Strict sparse cases: 36 pass /
+3 fail (was 18 / 21); full sparse list 10944 pass / 5 fail; no regression in the
+1/100 sample or the compute + geometry + tessellation lists; without
+`HK_G15_QUALIFY=sparse` the 1/100 sample matches the driver without these patches
+case for case.
 
 **Host halt request (kernel 0021, experimental).** A message of type 5 on the
 doorbell endpoint (`0x0085 << 48 | halt counter`) makes the firmware halt for a
@@ -88,11 +94,14 @@ dropped without being reported complete, so the recovery cannot drain it yet and
 still ends in a fail-stop. Open.
 
 **Witcher 3 (DX12) status.** With sparse exposed it starts and renders its menu
-correctly. In the world the tiler's parameter buffer runs away (one render asks
-for 300+ MB, every request from the same tiler position) with flickering, growing
-geometry; at the kernel's PB cap the tiler keeps asking and the hang ends in a
-fail-stop. The geometry corruption matches the shared writable fill page that
-Mesa 0004 removes; retesting with 0004 is next.
+correctly. Before Mesa 0004, in the world the tiler's parameter buffer ran away
+(one render asked for 300+ MB, every request from the same tiler position) with
+flickering, growing geometry; at the kernel's PB cap the tiler kept asking and the
+hang ended in a fail-stop. With 0004/0005 the runaway is gone (the buffer stays
+small), but the game still loses its device while loading the world: a
+fixed-function unit reads an address outside the user address range (ending in
+`...80000080` in both runs), i.e. it follows a bogus pointer, most likely from a
+resource descriptor. Recovery is contained (the desktop keeps running). Open.
 
 ## Test tools (`tests/`)
 

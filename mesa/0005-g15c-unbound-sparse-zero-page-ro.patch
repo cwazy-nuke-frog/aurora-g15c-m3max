@@ -1,0 +1,51 @@
+diff --git i/src/asahi/vulkan/hk_buffer.c w/src/asahi/vulkan/hk_buffer.c
+index f1df2beaaf1..35549a0c8c5 100644
+--- i/src/asahi/vulkan/hk_buffer.c
++++ w/src/asahi/vulkan/hk_buffer.c
+@@ -228,6 +228,15 @@ hk_bind_unbound_sparse_buffer(struct hk_device *dev, struct agx_va *va,
+    if (!hk_sparse_buffer_unmapped(&dev->dev))
+       return hk_bind_scratch(dev, va, 0, size_B);
+ 
++   /* G15C: the writable view of an unbound page maps the zero page too,
++    * read-only (see the unbind in hk_queue.c). */
++   if (hk_sparse_g15c(&dev->dev)) {
++      int ret = agx_bo_bind(&dev->dev, dev->dev.zero_bo, va->addr, size_B, 0,
++                            DRM_ASAHI_BIND_READ | agx_fill_bind_flags(&dev->dev));
++      if (ret)
++         return errno == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_UNKNOWN;
++   }
++
+    int ret = agx_bo_bind(&dev->dev, dev->dev.zero_bo,
+                          va->addr + dev->dev.sparse_ro_offset, size_B, 0,
+                          DRM_ASAHI_BIND_READ | agx_fill_bind_flags(&dev->dev));
+diff --git i/src/asahi/vulkan/hk_queue.c w/src/asahi/vulkan/hk_queue.c
+index 1ca42238502..c40b9e4abe4 100644
+--- i/src/asahi/vulkan/hk_queue.c
++++ w/src/asahi/vulkan/hk_queue.c
+@@ -774,7 +774,17 @@ hk_flush_bind(struct hk_bind_builder *b)
+     * so we don't leave a gap.
+     */
+    struct drm_asahi_gem_bind_op op;
+-   if (!b->mem && b->buffer && hk_sparse_buffer_unmapped(&b->dev->dev)) {
++   if (!b->mem && b->buffer && hk_sparse_g15c(&b->dev->dev)) {
++      /* G15C: the zero page, read-only. Every unit reads zero (the texture
++       * unit, index fetch and the PBE fault on an unmapped page), and a
++       * shader store to a read-only page is dropped. */
++      op = (struct drm_asahi_gem_bind_op){
++         .handle = b->dev->dev.zero_bo->uapi_handle,
++         .flags = DRM_ASAHI_BIND_READ | agx_fill_bind_flags(&b->dev->dev),
++         .addr = va_addr,
++         .range = b->size,
++      };
++   } else if (!b->mem && b->buffer && hk_sparse_buffer_unmapped(&b->dev->dev)) {
+       op = (struct drm_asahi_gem_bind_op){
+          .flags = DRM_ASAHI_BIND_UNBIND,
+          .addr = va_addr,
+@@ -836,6 +846,7 @@ hk_sparse_buffer_map_commit(struct hk_bind_builder *b)
+       const uint64_t pages = DIV_ROUND_UP(op->range, AIL_PAGESIZE);
+       const bool resident =
+          op->handle != b->dev->sparse_fill->uapi_handle &&
++         op->handle != b->dev->dev.zero_bo->uapi_handle &&
+          !(op->flags & DRM_ASAHI_BIND_UNBIND);
+ 
+       VkResult result = hk_update_physical_sparse_map(

@@ -4,7 +4,7 @@ epoch=1
 # Development versions sort by real UTC date, full reachable commit count,
 # then source hash. Hash-only same-day repins can downgrade existing packages.
 pkgver=26.3.0_devel.20261122.232644.e705eca833f
-pkgrel=5
+pkgrel=6
 pkgdesc='Aurora Asahi Gallium, Zink and Honeykrisp'
 arch=('aarch64')
 groups=('omarchy-platform-apple-silicon')
@@ -45,16 +45,21 @@ makedepends=('git' 'meson' 'ninja' 'python-mako' 'python-yaml' 'python-packaging
 # 0004: G15C strict sparse residency: unbound sparse buffer pages unmapped (shader
 # cores read zero and drop stores), texel reads through the read-only alias, fills
 # into sparse buffers by shader stores. Sparse stays behind HK_G15_QUALIFY=sparse.
+# 0005: those unbound pages map the zero page read-only instead of nothing: every
+# unit reads zero (texture, index fetch and PBE fault on unmapped pages), shader
+# stores to a read-only page are dropped.
 source=("$_src::git+$url.git#commit=$_commit"
         0001-hk-g15-qualify-switch.patch
         0002-g15c-cluster-spill-groups-indirect.patch
         0003-g15c-drop-cluster-spill.patch
-        0004-g15c-strict-sparse-residency.patch)
+        0004-g15c-strict-sparse-residency.patch
+        0005-g15c-unbound-sparse-zero-page-ro.patch)
 sha256sums=('SKIP'
             'fdcae710cc46de77c6ec3122ea8d61ef0e45564a77fdfe461b59dfaad139411a'
             'b5db16ac7a5bdeaa6592cc3e66c0739d0e05a53c20f332640856d0570fad1d79'
             'f17b2f0b951f8aa987fd649e95a39f166bc937c102ffc6dd1484baa675cfad70'
-            '686ec2c2720902756071da5ad2e549a7872f84c542faa963b2287d1841551cda')
+            '686ec2c2720902756071da5ad2e549a7872f84c542faa963b2287d1841551cda'
+            'bccc03968e460aede62dd74683c26bc39a8e64b6e7ac7cbfeea6c46837e748f7')
 options=('!debug')
 _options=(-Dplatforms=x11,wayland
   -Dgallium-drivers=asahi,zink,softpipe,llvmpipe -Dvulkan-drivers=asahi
@@ -73,6 +78,7 @@ prepare() {
   patch -Np1 -i "$srcdir/0002-g15c-cluster-spill-groups-indirect.patch"
   patch -Np1 -i "$srcdir/0003-g15c-drop-cluster-spill.patch"
   patch -Np1 -i "$srcdir/0004-g15c-strict-sparse-residency.patch"
+  patch -Np1 -i "$srcdir/0005-g15c-unbound-sparse-zero-page-ro.patch"
 }
 build() {
   # The bootstrap builds only three shader tools; the driver build runs tests.
