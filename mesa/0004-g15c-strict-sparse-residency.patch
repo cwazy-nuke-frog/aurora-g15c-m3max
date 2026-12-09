@@ -1,0 +1,115 @@
+diff --git i/src/asahi/vulkan/hk_buffer.h w/src/asahi/vulkan/hk_buffer.h
+index 86832cd4fb3..6f1445c8f85 100644
+--- i/src/asahi/vulkan/hk_buffer.h
++++ w/src/asahi/vulkan/hk_buffer.h
+@@ -109,11 +109,25 @@ void hk_release_sparse_scratch(struct hk_device *dev, uint64_t size_B);
+ /* On M5, the writable alias of an unbound sparse buffer page is left
+  * unmapped: soft faults read it as zero and drop stores. The shared scratch
+  * page would instead return whatever any other unbound page received. The
+- * read-only alias still maps the zero page. */
++ * read-only alias still maps the zero page.
++ *
++ * G15C shader cores do the same without the kernel feature (measured: a
++ * compute, vertex or fragment shader access to an unmapped page reads zero and
++ * its store is dropped, no fault), but its texture unit and PBE do fault:
++ * texel reads use the read-only alias and fills go through shader stores
++ * (hk_sparse_g15c()).
++ */
++static inline bool
++hk_sparse_g15c(const struct agx_device *dev)
++{
++   return dev->chip == AGX_CHIP_G15C;
++}
++
+ static inline bool
+ hk_sparse_buffer_unmapped(const struct agx_device *dev)
+ {
+-   return agx_chip_g17_m5(dev->chip) && agx_has_soft_fault(dev);
++   return (agx_chip_g17_m5(dev->chip) && agx_has_soft_fault(dev)) ||
++          hk_sparse_g15c(dev);
+ }
+ 
+ /* G13 and G14 build a texel buffer as a plain linear texture, which has no
+diff --git i/src/asahi/vulkan/hk_buffer_view.c w/src/asahi/vulkan/hk_buffer_view.c
+index 1e75a4a1d19..73e6045035f 100644
+--- i/src/asahi/vulkan/hk_buffer_view.c
++++ w/src/asahi/vulkan/hk_buffer_view.c
+@@ -149,7 +149,12 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
+     * either way (the shadow only exists for buffer->va != NULL), so this
+     * cannot move an ordinary texel buffer.
+     */
+-   const uint64_t sampled_base = g17p ? rw_base : ro_base;
++   /* G15C: unbound pages of the writable mapping are unmapped and the
++    * texture unit faults on them, so texel reads use the read-only alias,
++    * whose unbound pages map the zero page; the residency mask still applies.
++    */
++   const uint64_t sampled_base =
++      (g17p && !hk_sparse_g15c(&device->dev)) ? rw_base : ro_base;
+ 
+    uint32_t tail_offset_B = view->vk.offset & 0xf;
+    /* The G17P metadata names the view's exact address
+diff --git i/src/asahi/vulkan/hk_cmd_meta.c w/src/asahi/vulkan/hk_cmd_meta.c
+index 3a78a79a524..543ea474b80 100644
+--- i/src/asahi/vulkan/hk_cmd_meta.c
++++ w/src/asahi/vulkan/hk_cmd_meta.c
+@@ -5129,13 +5129,20 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
+       struct hk_meta_save save;
+       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+       struct hk_native_pbe_descriptor pbe;
+-      if (hk_g17p_fill_buffer_pbe_supported(dev, buffer, address, dstOffset,
++      /* G15C leaves a sparse buffer's unbound pages unmapped: the PBE fill
++       * faults there and the kernel admits an attachment only over mapped
++       * pages, while the compute fill's stores are dropped. */
++      const bool sparse_unmapped =
++         hk_sparse_g15c(&dev->dev) &&
++         (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT);
++      if (!sparse_unmapped &&
++          hk_g17p_fill_buffer_pbe_supported(dev, buffer, address, dstOffset,
+                                            size, &pbe))
+          hk_g17p_fill_buffer_pbe(cmd, dstBuffer, dstOffset, size, data, &pbe);
+       else
+          vk_meta_fill_buffer_addr(&cmd->vk, &dev->meta, address, size, data);
+       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+-      if (size && cmd->current_cs.cs) {
++      if (size && cmd->current_cs.cs && !sparse_unmapped) {
+          hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
+                                    address, size);
+       }
+diff --git i/src/asahi/vulkan/hk_physical_device.c w/src/asahi/vulkan/hk_physical_device.c
+index 3689758a0c6..35971c2ff63 100644
+--- i/src/asahi/vulkan/hk_physical_device.c
++++ w/src/asahi/vulkan/hk_physical_device.c
+@@ -1823,10 +1823,15 @@ hk_get_device_properties(const struct agx_device *dev,
+     * afterwards, which strict residency forbids. Report it only where the
+     * driconf asks (vkd3d-proton, for tiled resources tier 2). */
+    if (dev->chip == AGX_CHIP_G17P || dev->chip == AGX_CHIP_G15G ||
+-       dev->chip == AGX_CHIP_G15S || dev->chip == AGX_CHIP_G15C)
++       dev->chip == AGX_CHIP_G15S)
+       properties->sparseResidencyNonResidentStrict =
+          instance->drirc.misc.sparse_strict_residency;
+ 
++   /* G15C leaves unbound sparse buffer pages unmapped (hk_sparse_g15c()):
++    * they read zero and drop stores, so strict residency holds. */
++   if (dev->chip == AGX_CHIP_G15C)
++      properties->sparseResidencyNonResidentStrict = true;
++
+    /* G13 and G14 back the writable alias of an unbound page with the shared
+     * fill page, as G17P does: a store or copy into an unbound page is read
+     * back afterwards, and through the writable alias any unbound page returns
+diff --git i/src/asahi/vulkan/hk_shader.c w/src/asahi/vulkan/hk_shader.c
+index 550a730026b..ab0fb1e73db 100644
+--- i/src/asahi/vulkan/hk_shader.c
++++ w/src/asahi/vulkan/hk_shader.c
+@@ -3227,9 +3227,11 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
+    /* Unbound pages read as zero through soft faults, but a dropped store
+     * stays visible to later reads of its address, so storage-buffer stores
+     * still check residency. */
++   /* Not on G15C: they change no sparse CTS result there and break
++    * dEQP-VK.spirv_assembly...cooperative_matrix.type_punning.store.*. */
+    const bool sparse_store_guards =
+       dev->vk.enabled_features.sparseResidencyBuffer &&
+-      hk_sparse_buffer_unmapped(&dev->dev);
++      hk_sparse_buffer_unmapped(&dev->dev) && !hk_sparse_g15c(&dev->dev);
+ 
+    NIR_PASS(_, nir, hk_nir_lower_descriptors, rs, set_layout_count,
+             set_layouts, sparse_store_guards, sparse_store_guards,

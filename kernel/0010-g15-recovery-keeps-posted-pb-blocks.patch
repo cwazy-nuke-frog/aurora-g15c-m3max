@@ -1,0 +1,257 @@
+g15: a recovery's PB re-initialization keeps the blocks posted so far
+
+The page and block lists are shared by the allocator sets, and every re-initialization
+zeroed them and wrote only the initial 64 blocks back. The firmware reconstructs its PB
+state from the block list during a recovery, so after one whose drain answered growth
+(0007: 64 -> 104 blocks) it still counts the grown blocks after the InitBM, and their
+records are now zero (compact pointer 0). Every render that reached them within ~47 ms
+of such a recovery failed: an MMU fault writing 0x1000000200/0x400, or an immediate TA
+error blamed on that client (11-24: 18 faults, 11/30 vk-grow-queued-load bystanders
+lost, and Hyprland at 19:42). None of ~700 recoveries without growth did.
+
+A recovery now re-initializes with the posted count (records, PB manager, block_ctl,
+InitBM, C1); only an idle reclaim returns to the initial size. The lists are zeroed
+past the posted blocks after those are written. g15_recovery_keep_pb=0 restores the old
+behaviour. Log: "InitBM at draw N with B PB blocks".
+
+--- a/drivers/gpu/drm/asahi/asahi_core.rs
++++ b/drivers/gpu/drm/asahi/asahi_core.rs
+@@ -224,6 +224,10 @@
+             default: 1,
+             description: "G15: answer PB growth requests during the recovery drain (0: test only, brings back the drain stall the kill escalation then handles)",
+         },
++        g15_recovery_keep_pb: u32 {
++            default: 1,
++            description: "G15: a recovery's PB re-initialization keeps the blocks posted so far, which the firmware's reconstructed PB still counts (0: back to the initial size)",
++        },
+         g15_rebuild_alternate: u32 {
+             default: 1,
+             description: "G15: after the first allocator rebuild, later rebuilds alternate between two uncached sets instead of rewriting the live one in place (0: in place)",
+--- a/drivers/gpu/drm/asahi/g15/params.rs
++++ b/drivers/gpu/drm/asahi/g15/params.rs
+@@ -83,6 +83,12 @@
+     module_parameters::g15_drain_growth.value() != 0
+ }
+ 
++/// Whether a recovery's PB re-initialization keeps the blocks posted so far (0: back to the
++/// initial size, as before 0010).
++pub(crate) fn recovery_keep_pb() -> bool {
++    module_parameters::g15_recovery_keep_pb.value() != 0
++}
++
+ /// Whether allocator rebuilds after the first alternate between two uncached sets.
+ pub(crate) fn rebuild_alternate() -> bool {
+     module_parameters::g15_rebuild_alternate.value() != 0
+--- a/drivers/gpu/drm/asahi/g15/engine.rs
++++ b/drivers/gpu/drm/asahi/g15/engine.rs
+@@ -1045,8 +1045,9 @@
+                 self.init_render_pools(true)?;
+                 dev_info!(
+                     self.graph.dev.as_ref(),
+-                    "G15: render allocators re-initialized; InitBM at draw {}\n",
+-                    self.engine.draw + 1
++                    "G15: render allocators re-initialized; InitBM at draw {} with {} PB blocks\n",
++                    self.engine.draw + 1,
++                    self.pools.init_blocks
+                 );
+             }
+         }
+--- a/drivers/gpu/drm/asahi/g15/pools.rs
++++ b/drivers/gpu/drm/asahi/g15/pools.rs
+@@ -41,7 +41,9 @@
+ //!   gives no pages and can leave the TA stalled; the poll pass returns, and the host deadline
+ //!   and its recovery path apply, without a guarantee that they end the stall. Invalid requests
+ //!   are logged and left unanswered, so the host deadline applies. Recovery drops pending
+-//!   requests (epoch gate).
++//!   requests (epoch gate). A recovery's re-initialization keeps the blocks posted so far
++//!   (`g15_recovery_keep_pb`; the firmware's reconstructed PB still counts them); only a
++//!   reclaim returns to the initial size.
+ //! - Managers ASC-cached with an uncached spare set allocated with the graph; the first
+ //!   recovered render abort swaps to the spare and never rewrites the cached set (the ASC may
+ //!   still hold dirty lines of it). Later aborts move between that spare and a second
+@@ -200,6 +202,9 @@
+     chunks: KVec<PbChunk>,
+     /// The PB growth ledger since the last (re)initialization.
+     pub(crate) ledger: Ledger,
++    /// Blocks the current initialization posts (InitBM +0x10, TA register #33, C1): the
++    /// initial size, or after a recovery the blocks posted before it ([`Self::init`]).
++    pub(crate) init_blocks: u32,
+     /// C1 names the current initial pages.
+     c1_written: bool,
+     /// The unanswered-at-the-maximum warning was given since the last initialization.
+@@ -428,6 +433,7 @@
+             pb_pages,
+             pb_blocks,
+             chunks,
++            init_blocks: ledger.initial,
+             ledger,
+             c1_written: false,
+             exhausted_logged: false,
+@@ -506,7 +512,21 @@
+         // blocks of them, at most 4095 posted, and page limits at the firmware's growth maximum.
+         // The backing is kept. In every profile the block list declares its real 4096-record
+         // capacity.
+-        self.ledger.reinit();
++        //
++        // A recovery keeps the blocks posted so far (`g15_recovery_keep_pb`): the firmware
++        // reconstructs its PB state from the block list during the recovery (with the growth the
++        // drain answered, 0007) and keeps counting those blocks after the InitBM. Shrunk to the
++        // initial blocks, the records it then reaches are zero (compact pointer 0): on 11-24
++        // every render that got there within ~47 ms of a recovery that grew the PB faulted
++        // writing 0x1000000200/0x400, or its TA failed at once (a bystander, Hyprland). An idle
++        // reclaim, with no halt, still returns to the initial size.
++        if self.reclaim_pending || !super::params::recovery_keep_pb() {
++            self.ledger.reinit();
++        } else {
++            self.ledger.reinit_keep();
++        }
++        let blocks = self.ledger.posted;
++        self.init_blocks = blocks;
+         self.exhausted_logged = false;
+         self.reclaim_pending = false;
+         if tuning::PB_GROW {
+@@ -519,25 +539,28 @@
+         set.misc.fill(0, 0, misc::SIZE)?;
+         set.pb_counter.fill(0, 0, counter::SIZE)?;
+         set.scene_list.fill(0, 0, buffer::SCENE_LIST_SIZE)?;
+-        if tuning::PB_GROW {
+-            self.pb_pages.fill(0, 0, buffer::PAGE_LIST_SIZE)?;
+-            self.pb_blocks.fill(0, 0, buffer::BLOCK_LIST_SIZE)?;
+-        }
+         let heap = client::PB_HEAP;
+-        let initial = self.ledger.initial;
+-        if initial > self.ledger.backed {
++        if blocks > self.ledger.backed {
+             return Err(EINVAL);
+         }
+-        write_records(
+-            &self.pb_pages,
+-            0,
+-            (buffer::PAGES_PER_BLOCK * initial) as usize,
+-            |i| buffer::page_record(heap, i as u32).to_le_bytes(),
+-        )?;
++        let pages = (buffer::PAGES_PER_BLOCK * blocks) as usize;
++        write_records(&self.pb_pages, 0, pages, |i| {
++            buffer::page_record(heap, i as u32).to_le_bytes()
++        })?;
+         // The high word of every block record is zero (zero-filled, or only ever written 0).
+-        write_records(&self.pb_blocks, 0, initial as usize, |i| {
++        write_records(&self.pb_blocks, 0, blocks as usize, |i| {
+             le64(buffer::block_record(heap, i as u32) as u64)
+         })?;
++        if tuning::PB_GROW {
++            // Zero past the posted blocks, after writing them: a record below `blocks` is
++            // rewritten with its own value, never zero in between.
++            let page_bytes = 4 * pages;
++            let block_bytes = buffer::BLOCK_RECORD_BYTES * blocks as usize;
++            self.pb_pages
++                .fill(page_bytes, 0, buffer::PAGE_LIST_SIZE - page_bytes)?;
++            self.pb_blocks
++                .fill(block_bytes, 0, buffer::BLOCK_LIST_SIZE - block_bytes)?;
++        }
+         set.pb_manager.write(
+             0,
+             // The maximum the firmware sees is the asynchronous growth limit, below the mapped
+@@ -545,15 +568,15 @@
+             // (the firmware cannot finish a scene at its maximum without them; refused, its TA
+             // stalls and no kill ends it: ticket malik-na/linux-aurora#69).
+             &buffer::pb_manager_image(
+-                initial,
+-                self.soft_max(),
++                blocks,
++                self.soft_max().max(blocks),
+                 gva(&self.pb_pages)?,
+                 gva(&self.pb_blocks)?,
+                 set.block_ctl.va,
+                 set.pb_counter.va,
+             ),
+         )?;
+-        set.block_ctl.write(0, &buffer::block_ctl_image(initial))?;
++        set.block_ctl.write(0, &buffer::block_ctl_image(blocks))?;
+         set.misc.w32(misc::ENABLE, 1)?;
+         set.pb_counter.w32(0, 1)?;
+         crate::mem::sync();
+@@ -569,7 +592,7 @@
+             pb_mgr: set.pb_manager.va,
+             scene_list: set.scene_list.va,
+             mgr_misc: set.misc.va,
+-            init_blocks: self.ledger.initial,
++            init_blocks: self.init_blocks,
+         }
+     }
+ 
+@@ -841,7 +864,7 @@
+     pub(crate) fn publish_pb(&mut self, draw: u32) -> Result {
+         self.pools.live.pb_counter.w32(0, draw)?;
+         if !self.pools.c1_written {
+-            self.write_c1(&buffer::c1_record(self.pools.ledger.initial))?;
++            self.write_c1(&buffer::c1_record(self.pools.init_blocks))?;
+             self.pools.c1_written = true;
+         }
+         Ok(())
+--- a/drivers/gpu/drm/asahi/g15/pools/growth.rs
++++ b/drivers/gpu/drm/asahi/g15/pools/growth.rs
+@@ -18,7 +18,8 @@
+ //! whenever fewer than [`RESERVE_BLOCKS`] backed blocks remain above the posted count, so that
+ //! it can be backed after a reply; a request that finds no backed block waits
+ //! ([`Answer::Wait`]) and keeps its counter. A re-initialization ([`Ledger::reinit`]) returns
+-//! the posted count to the initial size and keeps the backing; [`Ledger::keep_chunks`] gives the
++//! the posted count to the initial size and keeps the backing (after a recovery,
++//! [`Ledger::reinit_keep`] keeps the posted count too); [`Ledger::keep_chunks`] gives the
+ //! chunks that the initial posting and the reserve need.
+ //!
+ //! Core-only (no `kernel` imports): this file is compiled by the host test harness as well.
+@@ -111,6 +112,13 @@
+     /// refusals start over, the backing stays.
+     pub(crate) const fn reinit(&mut self) {
+         self.posted = self.initial;
++        self.reinit_keep();
++    }
++
++    /// A re-initialization after a recovery: the posted blocks stay posted (the firmware's PB
++    /// state, reconstructed during the recovery, still counts them); the request counter and
++    /// the refusals start over.
++    pub(crate) const fn reinit_keep(&mut self) {
+         self.next_request = 0;
+         self.refusal_logged = false;
+         self.refusals = 0;
+@@ -509,6 +517,39 @@
+     }
+ 
+     #[test]
++    fn recovery_keeps_the_posted_blocks() {
++        // The 11-24 drain: 64 initial blocks, four grants of 10 answered in a recovery drain.
++        let mut l = backed(true, 64, 4095);
++        for counter in 0..4 {
++            let q = request(6, counter, 2);
++            assert!(l.admits(&q, true, true, 2));
++            match l.accept(&q) {
++                Answer::Grant { first, count } => {
++                    assert_eq!((first, count), (64 + 10 * counter, 10));
++                    l.post(count);
++                }
++                other => panic!("{:?}", other),
++            }
++        }
++        assert_eq!((l.posted, l.producer(), l.next_request), (104, 104, 4));
++        // A recovery's re-initialization keeps them posted; the counter restarts.
++        l.reinit_keep();
++        assert_eq!(
++            (l.posted, l.producer(), l.next_request, l.refusals, l.backed),
++            (104, 104, 0, 0, 4096)
++        );
++        assert!(l.admits(&request(6, 0, 3), true, true, 3));
++        match l.accept(&request(6, 0, 3)) {
++            Answer::Grant { first, .. } => assert_eq!(first, 104),
++            other => panic!("{:?}", other),
++        }
++        // Growth above the initial size still counts for a reclaim, which shrinks it.
++        assert!(l.reclaim_due(64, u64::MAX, 0));
++        l.reinit();
++        assert_eq!((l.posted, l.producer()), (64, 64));
++    }
++
++    #[test]
+     fn producer_wraps_at_k() {
+         let mut l = backed(true, 2048, 2048);
+         assert_eq!(l.producer(), 2048);

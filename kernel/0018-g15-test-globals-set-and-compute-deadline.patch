@@ -1,0 +1,133 @@
+--- a/drivers/gpu/drm/asahi/g15/params.rs
++++ b/drivers/gpu/drm/asahi/g15/params.rs
+@@ -52,7 +52,10 @@
+ 
+ /// Compute no-progress budget before the kill, ms.
+ pub(crate) fn compute_deadline_ms() -> u32 {
+-    module_parameters::g15_compute_deadline_ms.value().max(100)
++    match COMPUTE_DEADLINE_MS.load(Ordering::Relaxed) {
++        0 => module_parameters::g15_compute_deadline_ms.value().max(100),
++        ms => ms as u32,
++    }
+ }
+ 
+ /// Repoll while a ready prefix waits for record consumption, us.
+@@ -122,6 +125,9 @@
+ /// game's leftover renders grew the PB to 4095). With the cap the same drain shape (a hang
+ /// with four 3600-block renders queued) recovered 6/6 with no fail-stop.
+ static PB_REFUSE_ABOVE: AtomicU64 = AtomicU64::new(3584);
++/// TEST (0018): runtime override of `g15_compute_deadline_ms` (0 = the module parameter), so a
++/// compute hang can be left to the firmware's own compute timeouts for longer.
++static COMPUTE_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+ 
+ fn parse_u64(text: &str) -> Option<u64> {
+     let text = text.trim();
+@@ -135,6 +141,10 @@
+     parse_u64(text).filter(|v| *v <= 15)
+ }
+ 
++fn parse_ms(text: &str) -> Option<u64> {
++    parse_u64(text).filter(|v| *v == 0 || (100..=60_000).contains(v))
++}
++
+ fn parse_us(text: &str) -> Option<u64> {
+     parse_u64(text).filter(|v| *v <= 20_000)
+ }
+@@ -238,6 +248,7 @@
+ g15_diag_param!("g15_diag_late_us", DIAG_LATE_US, parse_us);
+ g15_diag_param!("g15_reinit_gap_us", REINIT_GAP_US, parse_us);
+ g15_diag_param!("g15_pb_refuse_above", PB_REFUSE_ABOVE, parse_blocks);
++g15_diag_param!("g15_diag_compute_deadline_ms", COMPUTE_DEADLINE_MS, parse_ms);
+ 
+ fn parse_blocks(text: &str) -> Option<u64> {
+     parse_u64(text).filter(|v| *v <= 4095)
+--- a/drivers/gpu/drm/asahi/g15/engine.rs
++++ b/drivers/gpu/drm/asahi/g15/engine.rs
+@@ -424,6 +424,8 @@
+     /// TEST (0017): the `aurora-g15/compute` dump and `compute_reseed` files.
+     pub(crate) debugfs_compute: Option<Pin<KBox<kernel::debugfs::File<Arc<Shared>>>>>,
+     pub(crate) debugfs_reseed: Option<Pin<KBox<kernel::debugfs::File<Arc<Shared>>>>>,
++    /// TEST (0018): the `aurora-g15/globals_set` file.
++    pub(crate) debugfs_globals: Option<Pin<KBox<kernel::debugfs::File<Arc<Shared>>>>>,
+     scratch: Option<KBox<Scratch>>,
+ }
+ 
+@@ -466,6 +468,7 @@
+             debugfs_pstate: None,
+             debugfs_compute: None,
+             debugfs_reseed: None,
++            debugfs_globals: None,
+             scratch: None,
+         }
+     }
+--- a/drivers/gpu/drm/asahi/g15/poll.rs
++++ b/drivers/gpu/drm/asahi/g15/poll.rs
+@@ -102,6 +102,49 @@
+     Ok(())
+ }
+ 
++/// TEST (0018): `echo "OFFSET VALUE" > aurora-g15/globals_set` writes one u32 of the firmware's
++/// compute/fragment timeout words in Globals and waits for the import (DEVCTL 0x13), while
++/// nothing is in flight (EBUSY otherwise). Offsets: +0x18 cswitch disable, +0x1c compute
++/// request, +0x20 relaxed compute kill, +0x24 fragment task, +0x9b0 compute cswitch timeout,
++/// +0x9b4 compute kill timeout, +0x9bc CDM backoff (u8 in the low byte).
++fn globals_set_write(
++    shared: &Arc<Shared>,
++    reader: &mut kernel::uaccess::UserSliceReader,
++) -> Result {
++    const ALLOWED: [usize; 7] = [0x18, 0x1c, 0x20, 0x24, 0x9b0, 0x9b4, 0x9bc];
++    fn num(t: &str) -> Option<u64> {
++        match t.strip_prefix("0x") {
++            Some(h) => u64::from_str_radix(h, 16).ok(),
++            None => t.parse::<u64>().ok(),
++        }
++    }
++    let len = reader.len();
++    if len == 0 || len > 40 {
++        return Err(EINVAL);
++    }
++    let mut bytes = [0u8; 40];
++    reader.read_slice(&mut bytes[..len])?;
++    let text = core::str::from_utf8(&bytes[..len]).map_err(|_| EINVAL)?;
++    let mut it = text.split_whitespace();
++    let offset = it.next().and_then(num).ok_or(EINVAL)? as usize;
++    let value = it.next().and_then(num).ok_or(EINVAL)?;
++    if it.next().is_some() || !ALLOWED.contains(&offset) || value > u64::from(u32::MAX) {
++        return Err(EINVAL);
++    }
++    let mut state = shared.state.lock();
++    let firmware = state.as_deref_mut().ok_or(ENODEV)?;
++    if !firmware.engine.flights.is_empty() {
++        return Err(EBUSY);
++    }
++    dev_info!(
++        firmware.graph.dev.as_ref(),
++        "G15: TEST Globals+{:#x}={} (aurora-g15/globals_set)\n",
++        offset,
++        value
++    );
++    firmware.preempt_set(offset, value as u32)
++}
++
+ /// The `aurora-g15/pstate` file contents.
+ fn pstate_show(shared: &Arc<Shared>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+     let state = shared.state.lock();
+@@ -231,6 +274,10 @@
+             ),
+             GFP_KERNEL,
+         )?;
++        let globals = KBox::pin_init(
++            dir.write_callback_file(c_str!("globals_set"), self.clone(), &globals_set_write),
++            GFP_KERNEL,
++        )?;
+         let mut state = self.state.lock();
+         let firmware = state.as_deref_mut().ok_or(ENODEV)?;
+         firmware.engine.shared = Some(self.clone());
+@@ -238,6 +285,7 @@
+         firmware.engine.debugfs_pstate = Some(pstate);
+         firmware.engine.debugfs_compute = Some(compute);
+         firmware.engine.debugfs_reseed = Some(reseed);
++        firmware.engine.debugfs_globals = Some(globals);
+         Ok(())
+     }
+ }

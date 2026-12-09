@@ -1,0 +1,78 @@
+--- a/drivers/gpu/drm/asahi/g15/recovery.rs
++++ b/drivers/gpu/drm/asahi/g15/recovery.rs
+@@ -157,6 +157,8 @@
+     /// Host halt requests sent for a hang with no firmware event and no effective kill
+     /// (debugfs `host_halts`).
+     pub(crate) host_halts: u64,
++    /// The recovery in progress follows a host halt request: a timeout, not a fault.
++    host_halt: bool,
+     /// The last recovery answered a further halt: the firmware state after it is suspect, so a
+     /// timeout of the next prefix blames nobody permanently. Cleared by any good retirement.
+     pub(crate) probation: bool,
+@@ -187,6 +189,7 @@
+             drain_timeouts: 0,
+             drain_kills: 0,
+             host_halts: 0,
++            host_halt: false,
+             probation: false,
+             halts: 0,
+             collateral: 0,
+@@ -350,7 +353,12 @@
+             HangAction::ArmDeadline => {
+                 // Host deadline, no firmware event: let the firmware kill it.
+                 self.report("hung, requesting preemption");
+-                let offset = self.kill_offset_now();
++                // TEST (0021): the switch forces only this kill, not the drain step's.
++                let offset = if params::force_fragment_kill() {
++                    logic::FRAGMENT_KILL
++                } else {
++                    self.kill_offset_now()
++                };
+                 let _ = self.kill_arm(offset);
+                 Ok(())
+             }
+@@ -378,6 +386,7 @@
+             && self.host_halt().is_ok()
+         {
+             recover = true;
++            self.recovery.host_halt = true;
+         }
+         let ctx = self.engine.flights.first().map_or(0, |f| f.job.slot());
+         let owner = OwnerOf(self.engine.flights.first().map(|f| f.job.owner));
+@@ -534,9 +543,6 @@
+ 
+     /// The divisor the host deadline arms for the oldest prefix.
+     fn kill_offset_now(&self) -> usize {
+-        if params::force_fragment_kill() {
+-            return logic::FRAGMENT_KILL;
+-        }
+         let observed = self.observe().unwrap_or_default();
+         logic::kill_offset(&self.receipts(0), &self.tail(), &observed)
+     }
+@@ -730,12 +736,22 @@
+         barrier();
+         let fault = self.engine_state().map_or(0, |state| state.fault);
+         let last = self.events.last_error;
+-        let error = match logic::failure(fault, last.map(|e| e.kind)) {
+-            Failure::Fault => EIO,
+-            Failure::Timeout => ETIMEDOUT,
++        let host_halt = core::mem::take(&mut self.recovery.host_halt);
++        let error = if host_halt && fault == 0 {
++            // No firmware event: the host deadline ended it.
++            ETIMEDOUT
++        } else {
++            match logic::failure(fault, last.map(|e| e.kind)) {
++                Failure::Fault => EIO,
++                Failure::Timeout => ETIMEDOUT,
++            }
+         };
+         let (kind, slot, raw) = last.map_or((0, -1, [0; 14]), |e| (e.kind, e.slot, e.raw));
+-        let what = if error == EIO { "fault" } else { "timeout" };
++        let what = match (host_halt, error == EIO) {
++            (true, false) => "timeout (host halt)",
++            (_, true) => "fault",
++            _ => "timeout",
++        };
+         dev_warn!(
+             self.dev(),
+             "GPU {}: event type {} slot {} raw {:08x?}; recovering\n",

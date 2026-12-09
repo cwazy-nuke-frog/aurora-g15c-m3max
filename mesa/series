@@ -1,0 +1,4 @@
+0001-hk-g15-qualify-switch.patch
+0002-g15c-cluster-spill-groups-indirect.patch
+0003-g15c-drop-cluster-spill.patch
+0004-g15c-strict-sparse-residency.patch

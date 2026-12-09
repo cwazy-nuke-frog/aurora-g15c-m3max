@@ -1,0 +1,410 @@
+g15 (diagnostic): runtime switches for the PB dump, settle delays and a late-write check
+
+On 7.3.0-1-10 (0011's dumps at hang detection and around every re-initialization,
+~1.5-2 ms each) the bystander case passed 110/110, against 7/30 on 1-9 with the same
+PB logic: the delay itself seems to prevent it. Runtime, root-writable switches in
+/sys/module/aurora/parameters to find which delay matters, all in one boot:
+
+  g15_diag_pb_dump    dump points (bits): 1 hang detected, 2 before re-init,
+                      4 after re-init, 8 fault (default 8: fault only, no timing change)
+  g15_diag_settle_us  busy wait in us (0..20000) at the points of
+  g15_diag_settle_at  (bits 1, 2, 4 as above; default 0)
+  g15_diag_late_us    after the rewrite wait this long with nothing published, then log
+                      the page/block records and PB manager words that no longer hold what
+                      was written ("G15 late ...": firmware writes after the rewrite)
+
+The dump also counts duplicate page records below the posted pages (one page on the
+free list twice). Replaces 0011's boot parameter g15_pb_dump. Defaults change nothing
+but the dump at a fault.
+
+--- a/drivers/gpu/drm/asahi/asahi_core.rs
++++ b/drivers/gpu/drm/asahi/asahi_core.rs
+@@ -228,10 +228,6 @@
+             default: 1,
+             description: "G15: a recovery's PB re-initialization keeps the blocks posted so far, which the firmware's reconstructed PB still counts (0: back to the initial size)",
+         },
+-        g15_pb_dump: u32 {
+-            default: 1,
+-            description: "G15 diagnostic: log the PB manager, block control, scene list and page/block-list summary at hang detection, around each recovery re-initialization and at every GPU fault (0: off)",
+-        },
+         g15_rebuild_alternate: u32 {
+             default: 1,
+             description: "G15: after the first allocator rebuild, later rebuilds alternate between two uncached sets instead of rewriting the live one in place (0: in place)",
+--- a/drivers/gpu/drm/asahi/g15/params.rs
++++ b/drivers/gpu/drm/asahi/g15/params.rs
+@@ -7,6 +7,9 @@
+ //! word is exactly 0x3e (0xbe with `g15_early_tiling`). Never advertise SOFT_FAULTS,
+ //! FEW_PRIMITIVES or RENDER_RAY_QUERY on G15S.
+ 
++use core::ffi::{c_char, c_int};
++use core::sync::atomic::{AtomicU64, Ordering};
++
+ use kernel::prelude::*;
+ 
+ use super::wire as uapi;
+@@ -89,9 +92,162 @@
+     module_parameters::g15_recovery_keep_pb.value() != 0
+ }
+ 
+-/// Diagnostic: whether the PB state is logged at hangs, re-initializations and faults.
+-pub(crate) fn pb_dump() -> bool {
+-    module_parameters::g15_pb_dump.value() != 0
++/// Diagnostic points of the runtime switches below (bits): at hang detection (before the
++/// handshake), after the drain before the re-initialization rewrites the pools, after it
++/// before the priming prefix is published, and at a GPU fault.
++pub(crate) const AT_HANG: u64 = 1;
++pub(crate) const AT_BEFORE_REINIT: u64 = 2;
++pub(crate) const AT_AFTER_REINIT: u64 = 4;
++pub(crate) const AT_FAULT: u64 = 8;
++
++/// Diagnostic (patch 0012), root-writable at runtime in /sys/module/aurora/parameters:
++/// `g15_diag_pb_dump` (points of the PB dump, default the fault only), `g15_diag_settle_us`
++/// and `g15_diag_settle_at` (a busy wait at those points), `g15_diag_late_us` (after the
++/// rewrite, wait, then report the list records the firmware changed while nothing ran).
++static DIAG_PB_DUMP: AtomicU64 = AtomicU64::new(AT_FAULT);
++static DIAG_SETTLE_US: AtomicU64 = AtomicU64::new(0);
++static DIAG_SETTLE_AT: AtomicU64 = AtomicU64::new(0);
++static DIAG_LATE_US: AtomicU64 = AtomicU64::new(0);
++
++fn parse_u64(text: &str) -> Option<u64> {
++    let text = text.trim();
++    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
++        Some(hex) => u64::from_str_radix(hex, 16).ok(),
++        None => text.parse::<u64>().ok(),
++    }
++}
++
++fn parse_points(text: &str) -> Option<u64> {
++    parse_u64(text).filter(|v| *v <= 15)
++}
++
++fn parse_us(text: &str) -> Option<u64> {
++    parse_u64(text).filter(|v| *v <= 20_000)
++}
++
++/// Stores the parsed value into the `AtomicU64` behind `kp`.
++///
++/// # Safety
++///
++/// `val` is NULL or NUL-terminated; `kp` was declared by `g15_diag_param!` (static
++/// `AtomicU64` storage).
++unsafe fn diag_set(
++    val: *const c_char,
++    kp: *const kernel::bindings::kernel_param,
++    parse: fn(&str) -> Option<u64>,
++) -> c_int {
++    if val.is_null() {
++        return EINVAL.to_errno();
++    }
++    // SAFETY: NUL-terminated per the contract.
++    let Ok(text) = unsafe { core::ffi::CStr::from_ptr(val) }.to_str() else {
++        return EINVAL.to_errno();
++    };
++    let Some(value) = parse(text) else {
++        return EINVAL.to_errno();
++    };
++    // SAFETY: `arg` points at the entry's static `AtomicU64`.
++    let slot = unsafe { &*(*kp).__bindgen_anon_1.arg.cast::<AtomicU64>() };
++    slot.store(value, Ordering::Relaxed);
++    0
++}
++
++/// # Safety
++///
++/// `buffer` is the parameter core's PAGE_SIZE output buffer; `kp` was declared by
++/// `g15_diag_param!`.
++unsafe extern "C" fn diag_get(
++    buffer: *mut c_char,
++    kp: *const kernel::bindings::kernel_param,
++) -> c_int {
++    use core::fmt::Write;
++    // SAFETY: static `AtomicU64` storage by contract.
++    let value = unsafe { &*((*kp).__bindgen_anon_1.arg.cast::<AtomicU64>()) }
++        .load(Ordering::Relaxed);
++    // SAFETY: 32 bytes fit in the PAGE_SIZE buffer and hold any u64 plus its NUL.
++    let bytes = unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), 32) };
++    let mut output = kernel::str::Formatter::new(bytes);
++    if write!(output, "{}\0", value).is_err() {
++        return EINVAL.to_errno();
++    }
++    (output.bytes_written() - 1) as c_int
++}
++
++macro_rules! g15_diag_param {
++    ($name:literal, $storage:ident, $parse:path) => {
++        const _: () = {
++            unsafe extern "C" fn set(
++                val: *const c_char,
++                kp: *const kernel::bindings::kernel_param,
++            ) -> c_int {
++                // SAFETY: called by the parameter parser with a value string (or NULL) and
++                // the entry declared below.
++                unsafe { diag_set(val, kp, $parse) }
++            }
++
++            static OPS: kernel::bindings::kernel_param_ops = kernel::bindings::kernel_param_ops {
++                flags: 0,
++                set: Some(set),
++                get: Some(diag_get),
++                free: None,
++            };
++
++            #[link_section = "__param"]
++            #[used(compiler)]
++            static PARAM: kernel::module_param::KernelParam =
++                kernel::module_param::KernelParam::new(kernel::bindings::kernel_param {
++                    name: kernel::str::as_char_ptr_in_const_context(if cfg!(MODULE) {
++                        kernel::c_str!($name)
++                    } else {
++                        kernel::c_str!(concat!("aurora.", $name))
++                    }),
++                    // SAFETY-free address of the module, as the m3 parameters take it.
++                    #[cfg(MODULE)]
++                    mod_: (&raw const kernel::bindings::__this_module).cast_mut(),
++                    #[cfg(not(MODULE))]
++                    mod_: core::ptr::null_mut(),
++                    ops: core::ptr::from_ref(&OPS),
++                    perm: 0o644,
++                    level: -1,
++                    flags: 0,
++                    __bindgen_anon_1: kernel::bindings::kernel_param__bindgen_ty_1 {
++                        arg: core::ptr::from_ref(&$storage).cast_mut().cast(),
++                    },
++                });
++        };
++    };
++}
++
++g15_diag_param!("g15_diag_pb_dump", DIAG_PB_DUMP, parse_points);
++g15_diag_param!("g15_diag_settle_us", DIAG_SETTLE_US, parse_us);
++g15_diag_param!("g15_diag_settle_at", DIAG_SETTLE_AT, parse_points);
++g15_diag_param!("g15_diag_late_us", DIAG_LATE_US, parse_us);
++
++/// Whether the PB state is logged at diagnostic point `at`.
++pub(crate) fn pb_dump(at: u64) -> bool {
++    DIAG_PB_DUMP.load(Ordering::Relaxed) & at != 0
++}
++
++/// Busy-waits `us` microseconds (udelay in steps of 100).
++pub(crate) fn busy_wait_us(us: u64) {
++    let mut left = us;
++    while left > 0 {
++        let step = left.min(100);
++        kernel::time::delay::udelay(kernel::time::Delta::from_micros(step as i64));
++        left -= step;
++    }
++}
++
++/// Busy-waits `g15_diag_settle_us` when `at` is one of `g15_diag_settle_at`.
++pub(crate) fn diag_settle(at: u64) {
++    if DIAG_SETTLE_AT.load(Ordering::Relaxed) & at != 0 {
++        busy_wait_us(DIAG_SETTLE_US.load(Ordering::Relaxed));
++    }
++}
++
++/// `g15_diag_late_us`: 0 = no late-write check.
++pub(crate) fn diag_late_us() -> u64 {
++    DIAG_LATE_US.load(Ordering::Relaxed)
+ }
+ 
+ /// Whether allocator rebuilds after the first alternate between two uncached sets.
+--- a/drivers/gpu/drm/asahi/g15/pools.rs
++++ b/drivers/gpu/drm/asahi/g15/pools.rs
+@@ -655,8 +655,8 @@
+     /// scene list) and a summary of the shared page and block lists, to find the firmware PB
+     /// state a recovery re-initialization leaves behind (on 1-9 a bystander's FS read a zero
+     /// page record seconds after re-initializations that kept 104 blocks).
+-    pub(crate) fn dump_pb(&self, tag: &str) {
+-        if !super::params::pb_dump() {
++    pub(crate) fn dump_pb(&self, at: u64, tag: &str) {
++        if !super::params::pb_dump(at) {
+             return;
+         }
+         dev_info!(
+@@ -739,11 +739,29 @@
+         let (mut high, mut high_min, mut high_max) = (0u32, -1i64, -1i64);
+         let (mut garbage, mut first_garbage, mut garbage_value) = (0u32, -1i64, 0u32);
+         let mut read_err = false;
++        // Duplicate page records below the posted pages: one page on the free list twice is
++        // handed out twice (two scenes in one page).
++        let mut seen = KVec::<u64>::from_elem(0, (buffer::MAX_PAGES / 64) as usize, GFP_ATOMIC).ok();
++        let (mut dups, mut first_dup, mut dup_value) = (0u32, -1i64, 0u32);
+         for i in 0..buffer::PAGE_LIST_SIZE / 4 {
+             let Ok(r) = self.pb_pages.r32(4 * i) else {
+                 read_err = true;
+                 break;
+             };
++            if i < low && (rec0..rec0 + buffer::MAX_PAGES).contains(&r) {
++                if let Some(seen) = seen.as_mut() {
++                    let page = (r - rec0) as usize;
++                    let bit = 1u64 << (page % 64);
++                    if seen[page / 64] & bit != 0 {
++                        dups += 1;
++                        if first_dup < 0 {
++                            first_dup = i as i64;
++                            dup_value = r;
++                        }
++                    }
++                    seen[page / 64] |= bit;
++                }
++            }
+             if i < low {
+                 if r == 0 {
+                     zero_low += 1;
+@@ -790,13 +808,17 @@
+         }
+         dev_info!(
+             self.dev,
+-            "G15 pbdump {}: pages below {}: zero {} (first {}) moved {} (first {}); above: {} non-zero (index {}..{}); outside the heap {} (first {} = 0x{:x}); blocks non-zero {} (last {}) not initial {}{}\n",
++            "G15 pbdump {}: pages below {}: zero {} (first {}) moved {} (first {}) duplicate {} (first {} = 0x{:x}{}); above: {} non-zero (index {}..{}); outside the heap {} (first {} = 0x{:x}); blocks non-zero {} (last {}) not initial {}{}\n",
+             tag,
+             low,
+             zero_low,
+             first_zero_low,
+             moved_low,
+             first_moved,
++            dups,
++            first_dup,
++            dup_value,
++            if seen.is_none() { ", not checked" } else { "" },
+             high,
+             high_min,
+             high_max,
+@@ -809,6 +831,85 @@
+             if read_err { "; READ ERROR" } else { "" }
+         );
+     }
++}
++
++impl Pools {
++    /// Diagnostic (`g15_diag_late_us`): `waited_us` after [`Self::init`] rewrote the lists,
++    /// with nothing published since, reports the page and block records and the live PB
++    /// manager and block-control words that no longer hold what was written: firmware writes
++    /// that landed after the rewrite (the old PB still freeing pages into the shared list).
++    pub(crate) fn check_rewrite(&self, waited_us: u64) {
++        let heap = client::PB_HEAP;
++        let low = (buffer::PAGES_PER_BLOCK * self.init_blocks) as usize;
++        let (mut changed, mut first, mut was, mut now) = (0u32, -1i64, 0u32, 0u32);
++        let mut read_err = false;
++        for i in 0..buffer::PAGE_LIST_SIZE / 4 {
++            let Ok(r) = self.pb_pages.r32(4 * i) else {
++                read_err = true;
++                break;
++            };
++            let expect = if i < low { buffer::page_record(heap, i as u32) } else { 0 };
++            if r != expect {
++                changed += 1;
++                if first < 0 {
++                    (first, was, now) = (i as i64, expect, r);
++                }
++            }
++        }
++        let mut blocks_changed = 0u32;
++        for i in 0..buffer::BLOCK_LIST_RECORDS as usize {
++            let expect = if (i as u32) < self.init_blocks {
++                buffer::block_record(heap, i as u32)
++            } else {
++                0
++            };
++            match (
++                self.pb_blocks.r32(buffer::BLOCK_RECORD_BYTES * i),
++                self.pb_blocks.r32(buffer::BLOCK_RECORD_BYTES * i + 4),
++            ) {
++                (Ok(lo), Ok(hi)) if lo == expect && hi == 0 => {}
++                (Ok(_), Ok(_)) => blocks_changed += 1,
++                _ => {
++                    read_err = true;
++                    break;
++                }
++            }
++        }
++        let image = buffer::pb_manager_image(
++            self.init_blocks,
++            self.soft_max().max(self.init_blocks),
++            gva(&self.pb_pages).unwrap_or(0),
++            gva(&self.pb_blocks).unwrap_or(0),
++            self.live.block_ctl.va,
++            self.live.pb_counter.va,
++        );
++        let mut manager_changed = 0u32;
++        for off in (0..pb_manager::SIZE & !3).step_by(4) {
++            let expect = u32::from_le_bytes([image[off], image[off + 1], image[off + 2], image[off + 3]]);
++            if self.live.pb_manager.r32(off).map_or(true, |v| v != expect) {
++                manager_changed += 1;
++            }
++        }
++        let ctl = (
++            self.live.block_ctl.r32(block_ctl::BLOCKS).unwrap_or(u32::MAX),
++            self.live.block_ctl.r32(block_ctl::PRODUCER).unwrap_or(u32::MAX),
++        );
++        dev_info!(
++            self.dev,
++            "G15 late {} us after the rewrite: page records changed {} (first {}: 0x{:x} -> 0x{:x}); block records changed {}; pb_manager words changed {}; block_ctl {}/{} (written {}){}\n",
++            waited_us,
++            changed,
++            first,
++            was,
++            now,
++            blocks_changed,
++            manager_changed,
++            ctl.0,
++            ctl.1,
++            self.init_blocks,
++            if read_err { "; READ ERROR" } else { "" }
++        );
++    }
+ }
+ 
+ /// One diagnostic line of [`Pools::dump_pb`].
+--- a/drivers/gpu/drm/asahi/g15/engine.rs
++++ b/drivers/gpu/drm/asahi/g15/engine.rs
+@@ -1042,7 +1042,9 @@
+             // it.
+             rebuild = self.recovery.reinit || self.engine.draw == 0;
+             if self.recovery.reinit {
+-                self.pools.dump_pb("before re-init");
++                super::params::diag_settle(super::params::AT_BEFORE_REINIT);
++                self.pools
++                    .dump_pb(super::params::AT_BEFORE_REINIT, "before re-init");
+                 self.init_render_pools(true)?;
+                 dev_info!(
+                     self.graph.dev.as_ref(),
+@@ -1050,7 +1052,14 @@
+                     self.engine.draw + 1,
+                     self.pools.init_blocks
+                 );
+-                self.pools.dump_pb("after re-init");
++                let late = super::params::diag_late_us();
++                if late != 0 {
++                    super::params::busy_wait_us(late);
++                    self.pools.check_rewrite(late);
++                }
++                self.pools
++                    .dump_pb(super::params::AT_AFTER_REINIT, "after re-init");
++                super::params::diag_settle(super::params::AT_AFTER_REINIT);
+             }
+         }
+         if self.engine.scratch.is_none() {
+--- a/drivers/gpu/drm/asahi/g15/poll.rs
++++ b/drivers/gpu/drm/asahi/g15/poll.rs
+@@ -424,7 +424,7 @@
+                 (f >> 17) & 0x3f
+             );
+         }
+-        self.pools.dump_pb("fault");
++        self.pools.dump_pb(super::params::AT_FAULT, "fault");
+     }
+ 
+     /// The oldest published prefix retired: its storage is released, its job completes when
+--- a/drivers/gpu/drm/asahi/g15/recovery.rs
++++ b/drivers/gpu/drm/asahi/g15/recovery.rs
+@@ -665,7 +665,8 @@
+             raw
+         );
+         self.recover_snapshot("error");
+-        self.pools.dump_pb("hang detected");
++        self.pools.dump_pb(super::params::AT_HANG, "hang detected");
++        super::params::diag_settle(super::params::AT_HANG);
+         let recovered = match self.handshake() {
+             Ok(recovered) => recovered,
+             Err(e) => {

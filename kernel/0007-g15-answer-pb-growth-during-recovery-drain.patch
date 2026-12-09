@@ -1,0 +1,35 @@
+--- a/drivers/gpu/drm/asahi/g15/recovery.rs
++++ b/drivers/gpu/drm/asahi/g15/recovery.rs
+@@ -704,8 +704,17 @@
+         let mut halts = 0;
+         self.recovery.halts = 0;
+         let mut t = 0;
++        let requests = self.pools.stats.requests;
+         while t < logic::DRAIN_POLLS && !self.drained() {
+             let _ = self.drain_rings();
++            // Renders of the failed prefixes that run after the resume can ask for PB growth;
++            // the poll pass that normally answers is not running, and an unanswered request
++            // leaves the TA waiting on the host with no firmware timeout (busy, no halt) until
++            // the drain gives up: the 11-23 fail-stop. Requests from before the halt were
++            // dropped above (epoch gate), so only post-resume ones are answered here.
++            if !self.events.grow.is_empty() {
++                let _ = self.answer_growth();
++            }
+             if self.control_r32(control::HALTED)? == 1
+                 && self.transport_error().is_none()
+                 && halts < logic::FURTHER_HALTS
+@@ -729,6 +738,14 @@
+             t += 1;
+         }
+         self.recover_snapshot("resumed");
++        let grown = self.pools.stats.requests - requests;
++        if grown != 0 {
++            dev_info!(
++                self.dev(),
++                "recovery: answered {} PB growth request(s) during the drain\n",
++                grown
++            );
++        }
+         self.report("recovery");
+         if !self.drained()
+             || self.control_r32(control::HALTED)? != 0

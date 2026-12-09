@@ -1,0 +1,280 @@
+g15 (diagnostic): log the PB state at hangs, recovery re-initializations and faults
+
+On 7.3.0-1-9 (0010) every re-initialization kept 104 PB blocks, yet 7 of 30
+vk-grow-queued-load bystanders had their FS read 0x1000000200 (a zero page
+record) 1-4 s after a recovery with no growth, and Hyprland's TA read a page
+record of 0x54400 (no host code writes such a value). Logs alone cannot show
+which firmware PB state is wrong. Read-only: with g15_pb_dump=1 (default in
+this build) log the non-zero words of both uncached allocator sets (PB manager,
+block_ctl, PB counter, misc, scene list) and a page/block-list summary at hang
+detection, before and after each recovery re-initialization, and at every GPU
+fault. No behaviour change.
+
+--- a/drivers/gpu/drm/asahi/asahi_core.rs
++++ b/drivers/gpu/drm/asahi/asahi_core.rs
+@@ -228,6 +228,10 @@
+             default: 1,
+             description: "G15: a recovery's PB re-initialization keeps the blocks posted so far, which the firmware's reconstructed PB still counts (0: back to the initial size)",
+         },
++        g15_pb_dump: u32 {
++            default: 1,
++            description: "G15 diagnostic: log the PB manager, block control, scene list and page/block-list summary at hang detection, around each recovery re-initialization and at every GPU fault (0: off)",
++        },
+         g15_rebuild_alternate: u32 {
+             default: 1,
+             description: "G15: after the first allocator rebuild, later rebuilds alternate between two uncached sets instead of rewriting the live one in place (0: in place)",
+--- a/drivers/gpu/drm/asahi/g15/params.rs
++++ b/drivers/gpu/drm/asahi/g15/params.rs
+@@ -89,6 +89,11 @@
+     module_parameters::g15_recovery_keep_pb.value() != 0
+ }
+ 
++/// Diagnostic: whether the PB state is logged at hangs, re-initializations and faults.
++pub(crate) fn pb_dump() -> bool {
++    module_parameters::g15_pb_dump.value() != 0
++}
++
+ /// Whether allocator rebuilds after the first alternate between two uncached sets.
+ pub(crate) fn rebuild_alternate() -> bool {
+     module_parameters::g15_rebuild_alternate.value() != 0
+--- a/drivers/gpu/drm/asahi/g15/pools.rs
++++ b/drivers/gpu/drm/asahi/g15/pools.rs
+@@ -649,6 +649,200 @@
+             self.stats.freed
+         )
+     }
++
++    /// Diagnostic (`g15_pb_dump`, patch 0011): logs, read-only, the non-zero words of the live
++    /// and the alternate uncached set (PB manager, block control, PB counter, misc record,
++    /// scene list) and a summary of the shared page and block lists, to find the firmware PB
++    /// state a recovery re-initialization leaves behind (on 1-9 a bystander's FS read a zero
++    /// page record seconds after re-initializations that kept 104 blocks).
++    pub(crate) fn dump_pb(&self, tag: &str) {
++        if !super::params::pb_dump() {
++            return;
++        }
++        dev_info!(
++            self.dev,
++            "G15 pbdump {}: init_blocks {} posted {} next_request {} backed {} live pb_manager 0x{:x} alt 0x{:x}\n",
++            tag,
++            self.init_blocks,
++            self.ledger.posted,
++            self.ledger.next_request,
++            self.ledger.backed,
++            self.live.pb_manager.va,
++            self.alt.as_ref().map_or(0, |a| a.pb_manager.va)
++        );
++        self.dump_set(tag, "live", &self.live);
++        if let Some(alt) = self.alt.as_ref() {
++            self.dump_set(tag, "alt", alt);
++        }
++        self.dump_lists(tag);
++    }
++
++    fn dump_set(&self, tag: &str, which: &str, set: &AllocatorSet) {
++        self.dump_words(tag, which, "pb_manager", &set.pb_manager, pb_manager::SIZE);
++        self.dump_words(tag, which, "block_ctl", &set.block_ctl, block_ctl::SIZE);
++        self.dump_words(tag, which, "pb_counter", &set.pb_counter, counter::SIZE);
++        self.dump_words(tag, which, "misc", &set.misc, misc::SIZE);
++        self.dump_words(tag, which, "scene_list", &set.scene_list, buffer::SCENE_LIST_SIZE);
++    }
++
++    /// One or more lines of `+offset=value` for the non-zero 32-bit words of `object`.
++    fn dump_words(&self, tag: &str, which: &str, name: &str, object: &FwObject, size: usize) {
++        use fmt::Write;
++        let mut line = DumpLine::new();
++        let mut zero = 0u32;
++        let mut part = 0u32;
++        for off in (0..size & !3).step_by(4) {
++            let Ok(v) = object.r32(off) else {
++                let _ = write!(line, " +{:x}=ERR", off);
++                break;
++            };
++            if v == 0 {
++                zero += 1;
++                continue;
++            }
++            if line.len > DumpLine::FLUSH {
++                dev_info!(
++                    self.dev,
++                    "G15 pbdump {}: {} {}[{}]:{}\n",
++                    tag,
++                    which,
++                    name,
++                    part,
++                    line.as_str()
++                );
++                line = DumpLine::new();
++                part += 1;
++            }
++            let _ = write!(line, " +{:x}={:x}", off, v);
++        }
++        dev_info!(
++            self.dev,
++            "G15 pbdump {}: {} {}[{}]:{} ({} zero words)\n",
++            tag,
++            which,
++            name,
++            part,
++            line.as_str(),
++            zero
++        );
++    }
++
++    /// The shared lists: page records below the posted pages that are zero or not their
++    /// initial value, non-zero records above them (written by the firmware), records outside
++    /// the heap, and the block records.
++    fn dump_lists(&self, tag: &str) {
++        let heap = client::PB_HEAP;
++        let rec0 = buffer::page_record(heap, 0);
++        let low = (buffer::PAGES_PER_BLOCK * self.ledger.posted) as usize;
++        let (mut zero_low, mut first_zero_low) = (0u32, -1i64);
++        let (mut moved_low, mut first_moved) = (0u32, -1i64);
++        let (mut high, mut high_min, mut high_max) = (0u32, -1i64, -1i64);
++        let (mut garbage, mut first_garbage, mut garbage_value) = (0u32, -1i64, 0u32);
++        let mut read_err = false;
++        for i in 0..buffer::PAGE_LIST_SIZE / 4 {
++            let Ok(r) = self.pb_pages.r32(4 * i) else {
++                read_err = true;
++                break;
++            };
++            if i < low {
++                if r == 0 {
++                    zero_low += 1;
++                    if first_zero_low < 0 {
++                        first_zero_low = i as i64;
++                    }
++                } else if r != buffer::page_record(heap, i as u32) {
++                    moved_low += 1;
++                    if first_moved < 0 {
++                        first_moved = i as i64;
++                    }
++                }
++            } else if r != 0 {
++                high += 1;
++                if high_min < 0 {
++                    high_min = i as i64;
++                }
++                high_max = i as i64;
++            }
++            if r != 0 && !(rec0..rec0 + buffer::MAX_PAGES).contains(&r) {
++                garbage += 1;
++                if first_garbage < 0 {
++                    first_garbage = i as i64;
++                    garbage_value = r;
++                }
++            }
++        }
++        let (mut blocks, mut block_max, mut block_bad) = (0u32, -1i64, 0u32);
++        for i in 0..buffer::BLOCK_LIST_RECORDS as usize {
++            let (Ok(lo), Ok(hi)) = (
++                self.pb_blocks.r32(buffer::BLOCK_RECORD_BYTES * i),
++                self.pb_blocks.r32(buffer::BLOCK_RECORD_BYTES * i + 4),
++            ) else {
++                read_err = true;
++                break;
++            };
++            if lo | hi != 0 {
++                blocks += 1;
++                block_max = i as i64;
++                if hi != 0 || lo != buffer::block_record(heap, i as u32) {
++                    block_bad += 1;
++                }
++            }
++        }
++        dev_info!(
++            self.dev,
++            "G15 pbdump {}: pages below {}: zero {} (first {}) moved {} (first {}); above: {} non-zero (index {}..{}); outside the heap {} (first {} = 0x{:x}); blocks non-zero {} (last {}) not initial {}{}\n",
++            tag,
++            low,
++            zero_low,
++            first_zero_low,
++            moved_low,
++            first_moved,
++            high,
++            high_min,
++            high_max,
++            garbage,
++            first_garbage,
++            garbage_value,
++            blocks,
++            block_max,
++            block_bad,
++            if read_err { "; READ ERROR" } else { "" }
++        );
++    }
++}
++
++/// One diagnostic line of [`Pools::dump_pb`].
++struct DumpLine {
++    bytes: [u8; 320],
++    len: usize,
++}
++
++impl DumpLine {
++    /// Past this length the line is logged and a new one started.
++    const FLUSH: usize = 280;
++
++    const fn new() -> Self {
++        Self {
++            bytes: [0; 320],
++            len: 0,
++        }
++    }
++
++    fn as_str(&self) -> &str {
++        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or(" ?")
++    }
++}
++
++impl fmt::Write for DumpLine {
++    fn write_str(&mut self, text: &str) -> fmt::Result {
++        let end = self.len + text.len();
++        self.bytes
++            .get_mut(self.len..end)
++            .ok_or(fmt::Error)?
++            .copy_from_slice(text.as_bytes());
++        self.len = end;
++        Ok(())
++    }
+ }
+ 
+ impl Firmware {
+--- a/drivers/gpu/drm/asahi/g15/engine.rs
++++ b/drivers/gpu/drm/asahi/g15/engine.rs
+@@ -1042,6 +1042,7 @@
+             // it.
+             rebuild = self.recovery.reinit || self.engine.draw == 0;
+             if self.recovery.reinit {
++                self.pools.dump_pb("before re-init");
+                 self.init_render_pools(true)?;
+                 dev_info!(
+                     self.graph.dev.as_ref(),
+@@ -1049,6 +1050,7 @@
+                     self.engine.draw + 1,
+                     self.pools.init_blocks
+                 );
++                self.pools.dump_pb("after re-init");
+             }
+         }
+         if self.engine.scratch.is_none() {
+--- a/drivers/gpu/drm/asahi/g15/poll.rs
++++ b/drivers/gpu/drm/asahi/g15/poll.rs
+@@ -424,6 +424,7 @@
+                 (f >> 17) & 0x3f
+             );
+         }
++        self.pools.dump_pb("fault");
+     }
+ 
+     /// The oldest published prefix retired: its storage is released, its job completes when
+--- a/drivers/gpu/drm/asahi/g15/recovery.rs
++++ b/drivers/gpu/drm/asahi/g15/recovery.rs
+@@ -665,6 +665,7 @@
+             raw
+         );
+         self.recover_snapshot("error");
++        self.pools.dump_pb("hang detected");
+         let recovered = match self.handshake() {
+             Ok(recovered) => recovered,
+             Err(e) => {

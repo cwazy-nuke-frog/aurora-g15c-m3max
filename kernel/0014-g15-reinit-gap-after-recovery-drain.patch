@@ -1,0 +1,134 @@
+g15: wait a minimum gap between a recovery's drain and the re-initialization
+
+A recovery's drain ends when the queues and stages are done, but the firmware
+still releases the drained draws' PB pages for a while after, in state the host
+cannot see. An InitBM published within that time (the bystander's next render, or
+the compositor's) makes the firmware free those pages into the new PB, whose free
+list already holds every page: pages listed twice, handed to two scenes, and a
+bystander's FS (or Hyprland's TA) reads a zero or garbage pointer seconds later,
+its context is lost, and Hyprland aborts.
+
+Evidence (11-24, vk-grow-queued-load, bystander must stay alive; diagnostics in
+0011/0012): every fault had 3-20 duplicate page records in the free list and no
+zero or out-of-heap ones; in the 3 ms after the rewrite the firmware wrote nothing
+to the lists or the PB manager; the PB manager's draw stamps were already equal at
+the drain end (a stamp wait, tried as 0013, never waited and did not help). A gap
+between the drain and the InitBM: none 13-15/20, 250 us 16/20, 500 us 17/20,
+1 ms and longer 210/210, wherever it sits between the drain and the InitBM; a delay
+before the drain did not help (17/20).
+
+Record when the drain of a recovery that schedules a re-initialization ended, and
+before the re-initialization wait until g15_reinit_gap_us (default 5000, runtime
+writable, 0 = off) has passed since; log the wait. A busy wait under the device
+lock, only after a recovery. A workaround until the firmware's own signal is found.
+
+--- a/drivers/gpu/drm/asahi/g15/params.rs
++++ b/drivers/gpu/drm/asahi/g15/params.rs
+@@ -108,6 +108,9 @@
+ static DIAG_SETTLE_US: AtomicU64 = AtomicU64::new(0);
+ static DIAG_SETTLE_AT: AtomicU64 = AtomicU64::new(0);
+ static DIAG_LATE_US: AtomicU64 = AtomicU64::new(0);
++/// Patch 0014: the minimum time between a recovery's drain and the re-initialization
++/// ([`super::Firmware::wait_reinit_gap`]); runtime-writable like the switches above.
++static REINIT_GAP_US: AtomicU64 = AtomicU64::new(5_000);
+ 
+ fn parse_u64(text: &str) -> Option<u64> {
+     let text = text.trim();
+@@ -222,6 +225,12 @@
+ g15_diag_param!("g15_diag_settle_us", DIAG_SETTLE_US, parse_us);
+ g15_diag_param!("g15_diag_settle_at", DIAG_SETTLE_AT, parse_points);
+ g15_diag_param!("g15_diag_late_us", DIAG_LATE_US, parse_us);
++g15_diag_param!("g15_reinit_gap_us", REINIT_GAP_US, parse_us);
++
++/// `g15_reinit_gap_us`: 0 = the re-initialization does not wait for the gap.
++pub(crate) fn reinit_gap_us() -> u64 {
++    REINIT_GAP_US.load(Ordering::Relaxed)
++}
+ 
+ /// Whether the PB state is logged at diagnostic point `at`.
+ pub(crate) fn pb_dump(at: u64) -> bool {
+--- a/drivers/gpu/drm/asahi/g15/recovery.rs
++++ b/drivers/gpu/drm/asahi/g15/recovery.rs
+@@ -128,6 +128,10 @@
+     /// it publishes renders.
+     pub(crate) fs_resync: bool,
+     pub(crate) reinit: bool,
++    /// When the drain of the recovery that set `reinit` ended (monotonic ns; 0: not set by a
++    /// recovery, e.g. an idle reclaim). The re-initialization waits until
++    /// `g15_reinit_gap_us` has passed since ([`Firmware::wait_reinit_gap`]).
++    pub(crate) reinit_since_ns: u64,
+     /// Firmware error events already answered.
+     pub(crate) errors_seen: u32,
+     /// The retirement check of this poll pass saw a fault; set by the poll pass, consumed by
+@@ -164,6 +168,7 @@
+             kill_ended: false,
+             fs_resync: false,
+             reinit: false,
++            reinit_since_ns: 0,
+             errors_seen: 0,
+             receipt_fault: false,
+             failed: None,
+@@ -243,6 +248,7 @@
+         if self.receipts(0).renders != 0 && offset == logic::FRAGMENT_KILL {
+             // Aborted scene: PB state untrusted.
+             self.recovery.reinit = true;
++            self.recovery.reinit_since_ns = super::engine::now_ns();
+         }
+         for flight in self.engine.flights.iter_mut().skip(1) {
+             flight.doomed = true;
+@@ -371,6 +377,7 @@
+                 if render {
+                     self.recovery.fs_resync = true;
+                     self.recovery.reinit = true;
++                    self.recovery.reinit_since_ns = super::engine::now_ns();
+                 }
+                 // A timeout right after a recovery that answered a further halt is blamed on
+                 // the suspect firmware state, not on the client that happened to run next.
+@@ -639,6 +646,37 @@
+         Ok((self.control_r32(control::RESUME)? == 0, t))
+     }
+ 
++    /// Before a recovery's re-initialization of the render allocators: waits until
++    /// `g15_reinit_gap_us` (default 5000) has passed since the recovery's drain ended.
++    ///
++    /// The drain ends when the queues and stages are done, but the firmware still releases
++    /// the drained draws' PB pages for a while after, in state the host cannot see (the PB
++    /// manager's stamps are already equal, the lists unchanged). An InitBM within that time
++    /// makes it free those pages into the new PB, whose free list already holds every page:
++    /// pages listed twice, handed to two scenes, and a bystander (or the compositor) reads a
++    /// zero or garbage pointer seconds later. Measured on 11-24 (vk-grow-queued-load,
++    /// bystander alive): no gap 13-15/20, 250 us 16/20, 500 us 17/20, 1 ms and longer
++    /// 210/210; every fault had 3-20 duplicate page records. The wait is a busy wait under
++    /// the device lock, only after a recovery.
++    pub(crate) fn wait_reinit_gap(&mut self) {
++        let since = core::mem::take(&mut self.recovery.reinit_since_ns);
++        let gap = super::params::reinit_gap_us();
++        if since == 0 || gap == 0 {
++            return;
++        }
++        let elapsed = super::engine::now_ns().saturating_sub(since) / 1000;
++        let wait = gap.saturating_sub(elapsed);
++        if wait != 0 {
++            super::params::busy_wait_us(wait);
++        }
++        dev_info!(
++            self.dev(),
++            "G15: re-initialization {} us after the recovery's drain (waited {} us for the firmware's page release)\n",
++            elapsed + wait,
++            wait
++        );
++    }
++
+     /// The firmware recovery handshake, with a published prefix active (or a firmware error
+     /// with nothing published) and a firmware error event seen (or a receipt fault). Returns
+     /// the error for the failed prefixes and whether the firmware halted, consumed the host's
+--- a/drivers/gpu/drm/asahi/g15/engine.rs
++++ b/drivers/gpu/drm/asahi/g15/engine.rs
+@@ -1042,6 +1042,7 @@
+             // it.
+             rebuild = self.recovery.reinit || self.engine.draw == 0;
+             if self.recovery.reinit {
++                self.wait_reinit_gap();
+                 super::params::diag_settle(super::params::AT_BEFORE_REINIT);
+                 self.pools
+                     .dump_pb(super::params::AT_BEFORE_REINIT, "before re-init");

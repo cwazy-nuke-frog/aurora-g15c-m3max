@@ -1,0 +1,250 @@
+--- a/drivers/gpu/drm/asahi/asahi_core.rs	2026-11-24 18:54:52.682525403 +0200
++++ b/drivers/gpu/drm/asahi/asahi_core.rs	2026-11-24 18:54:52.297221760 +0200
+@@ -220,6 +220,10 @@
+             default: 1,
+             description: "G15: answer firmware halts with the halt/resume handshake (0: fail-stop)",
+         },
++        g15_drain_growth: u32 {
++            default: 1,
++            description: "G15: answer PB growth requests during the recovery drain (0: test only, brings back the drain stall the kill escalation then handles)",
++        },
+         g15_rebuild_alternate: u32 {
+             default: 1,
+             description: "G15: after the first allocator rebuild, later rebuilds alternate between two uncached sets instead of rewriting the live one in place (0: in place)",
+--- a/drivers/gpu/drm/asahi/g15/params.rs	2026-11-24 18:54:52.697868433 +0200
++++ b/drivers/gpu/drm/asahi/g15/params.rs	2026-11-24 18:54:52.303422728 +0200
+@@ -77,6 +77,12 @@
+     module_parameters::g15_recovery.value() != 0
+ }
+ 
++/// Whether the recovery drain answers PB growth requests (0: test switch that brings back the
++/// 11-23 drain stall).
++pub(crate) fn drain_growth() -> bool {
++    module_parameters::g15_drain_growth.value() != 0
++}
++
+ /// Whether allocator rebuilds after the first alternate between two uncached sets.
+ pub(crate) fn rebuild_alternate() -> bool {
+     module_parameters::g15_rebuild_alternate.value() != 0
+--- a/drivers/gpu/drm/asahi/g15/poll.rs	2026-11-24 18:54:52.636289456 +0200
++++ b/drivers/gpu/drm/asahi/g15/poll.rs	2026-11-24 18:54:52.310232718 +0200
+@@ -718,8 +718,13 @@
+         )?;
+         writeln!(
+             f,
+-            "failstops {} halt_timeouts {} resume_timeouts {} drain_timeouts {} collateral {}",
+-            r.failstops, r.halt_timeouts, r.resume_timeouts, r.drain_timeouts, r.collateral
++            "failstops {} halt_timeouts {} resume_timeouts {} drain_timeouts {} collateral {} drain_kills {}",
++            r.failstops,
++            r.halt_timeouts,
++            r.resume_timeouts,
++            r.drain_timeouts,
++            r.collateral,
++            r.drain_kills
+         )?;
+         writeln!(
+             f,
+--- a/drivers/gpu/drm/asahi/g15/recovery.rs	2026-11-24 18:54:52.798211895 +0200
++++ b/drivers/gpu/drm/asahi/g15/recovery.rs	2026-11-24 18:54:52.316127594 +0200
+@@ -54,7 +54,7 @@
+     time::{ClockSource, Monotonic},
+ };
+ 
+-use logic::{Failure, HangAction, HangInputs};
++use logic::{DrainStep, Failure, HangAction, HangInputs};
+ 
+ use super::fw::channels::{devctl, DevCtl, RING_SLOTS};
+ use super::fw::initdata::{control, globals};
+@@ -144,6 +144,8 @@
+     pub(crate) halt_timeouts: u64,
+     pub(crate) resume_timeouts: u64,
+     pub(crate) drain_timeouts: u64,
++    /// Drain stalls answered with a kill request before giving up (debugfs `drain_kills`).
++    pub(crate) drain_kills: u64,
+     /// The last recovery answered a further halt: the firmware state after it is suspect, so a
+     /// timeout of the next prefix blames nobody permanently. Cleared by any good retirement.
+     pub(crate) probation: bool,
+@@ -171,6 +173,7 @@
+             halt_timeouts: 0,
+             resume_timeouts: 0,
+             drain_timeouts: 0,
++            drain_kills: 0,
+             probation: false,
+             halts: 0,
+             collateral: 0,
+@@ -705,37 +708,80 @@
+         self.recovery.halts = 0;
+         let mut t = 0;
+         let requests = self.pools.stats.requests;
+-        while t < logic::DRAIN_POLLS && !self.drained() {
+-            let _ = self.drain_rings();
+-            // Renders of the failed prefixes that run after the resume can ask for PB growth;
+-            // the poll pass that normally answers is not running, and an unanswered request
+-            // leaves the TA waiting on the host with no firmware timeout (busy, no halt) until
+-            // the drain gives up: the 11-23 fail-stop. Requests from before the halt were
+-            // dropped above (epoch gate), so only post-resume ones are answered here.
+-            if !self.events.grow.is_empty() {
+-                let _ = self.answer_growth();
+-            }
+-            if self.control_r32(control::HALTED)? == 1
+-                && self.transport_error().is_none()
+-                && halts < logic::FURTHER_HALTS
+-            {
+-                halts += 1;
+-                self.recovery.halts = halts;
+-                self.recover_snapshot("halted again");
+-                if !self.acknowledge_halt()?.0 {
+-                    dev_err!(
++        // Drain window, then at most one kill request and its budget before giving up.
++        let mut budget = logic::DRAIN_POLLS;
++        let mut killed: Option<&str> = None;
++        loop {
++            while t < budget && !self.drained() {
++                let _ = self.drain_rings();
++                // Renders of the failed prefixes that run after the resume can ask for PB growth;
++                // the poll pass that normally answers is not running, and an unanswered request
++                // leaves the TA waiting on the host with no firmware timeout (busy, no halt) until
++                // the drain gives up: the 11-23 fail-stop. Requests from before the halt were
++                // dropped above (epoch gate), so only post-resume ones are answered here.
++                if !self.events.grow.is_empty() && params::drain_growth() {
++                    let _ = self.answer_growth();
++                }
++                if self.control_r32(control::HALTED)? == 1
++                    && self.transport_error().is_none()
++                    && halts < logic::FURTHER_HALTS
++                {
++                    halts += 1;
++                    self.recovery.halts = halts;
++                    self.recover_snapshot("halted again");
++                    if !self.acknowledge_halt()?.0 {
++                        dev_err!(
++                            self.dev(),
++                            "recovery: resume after a further halt not consumed\n"
++                        );
++                        self.recovery.resume_timeouts += 1;
++                        return Ok(false);
++                    }
++                    // Restart the drain wait, counting this poll.
++                    t = 1;
++                    continue;
++                }
++                poll_sleep();
++                t += 1;
++            }
++            if self.drained() {
++                break;
++            }
++            // Not drained in the window: a stall the firmware does not time out by itself (busy,
++            // no halt). Before the fail-stop, ask the firmware to end the leftover work of the
++            // failed prefixes with the hang request the host deadline uses; their jobs fail with
++            // the recovery anyway.
++            let halted = self.control_r32(control::HALTED)? == 1;
++            let offset = self.kill_offset_now();
++            match logic::drain_escalation(
++                halted,
++                self.transport_error().is_none(),
++                killed.is_some(),
++                offset,
++            ) {
++                DrainStep::Kill(offset) => {
++                    let kind = if offset == logic::FRAGMENT_KILL {
++                        "fragment"
++                    } else {
++                        "compute"
++                    };
++                    dev_warn!(
+                         self.dev(),
+-                        "recovery: resume after a further halt not consumed\n"
++                        "recovery: drain stalled ({} ms): asking the firmware to end the leftover work ({} request)\n",
++                        t,
++                        kind
+                     );
+-                    self.recovery.resume_timeouts += 1;
+-                    return Ok(false);
++                    self.recover_snapshot("drain stalled");
++                    self.report("drain stalled");
++                    self.recovery.drain_kills += 1;
++                    killed = Some(kind);
++                    // Disarmed by fail_or_recover after a good handshake (preempt_disarm).
++                    let _ = self.kill_arm(offset);
++                    budget = logic::KILL_BUDGET_MS as u32;
++                    t = 0;
+                 }
+-                // Restart the drain wait, counting this poll.
+-                t = 1;
+-                continue;
++                DrainStep::FailStop => break,
+             }
+-            poll_sleep();
+-            t += 1;
+         }
+         self.recover_snapshot("resumed");
+         let grown = self.pools.stats.requests - requests;
+@@ -759,6 +805,14 @@
+             self.recovery.drain_timeouts += 1;
+             return Ok(false);
+         }
++        if let Some(kind) = killed {
++            dev_warn!(
++                self.dev(),
++                "recovery: leftover work ended by the {} request ({} ms)\n",
++                kind,
++                t
++            );
++        }
+         Ok(true)
+     }
+ }
+--- a/drivers/gpu/drm/asahi/g15/recovery/logic.rs	2026-11-24 18:54:52.320733527 +0200
++++ b/drivers/gpu/drm/asahi/g15/recovery/logic.rs	2026-11-24 18:54:52.322358206 +0200
+@@ -168,6 +168,32 @@
+     }
+ }
+ 
++/// What a recovery does when the failed prefixes did not drain within the drain window.
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++pub(crate) enum DrainStep {
++    /// Ask the firmware to end the leftover work with this kill divisor, then drain again for
++    /// [`KILL_BUDGET_MS`].
++    Kill(usize),
++    /// Give up: fail-stop.
++    FailStop,
++}
++
++/// The drain-timeout escalation: one kill request (`offset` from [`kill_offset`]) while the
++/// firmware is running (not halted) with a working transport; a second timeout, a halted
++/// firmware or a broken transport fail-stops.
++pub(crate) fn drain_escalation(
++    halted: bool,
++    transport_ok: bool,
++    killed: bool,
++    offset: usize,
++) -> DrainStep {
++    if !halted && transport_ok && !killed {
++        DrainStep::Kill(offset)
++    } else {
++        DrainStep::FailStop
++    }
++}
++
+ /// Firmware DONE/READ reached the newest published ends of every queue and every channel
+ /// record was consumed (the caller adds the engine-idle test).
+ pub(crate) fn queues_drained(t: &Tail, o: &Observed) -> bool {
+@@ -623,4 +649,17 @@
+             HangAction::Fail { recover: false }
+         );
+     }
++
++    #[test]
++    fn drain_escalation_kills_once_then_fails_stop() {
++        use DrainStep::*;
++        assert_eq!(drain_escalation(false, true, false, FRAGMENT_KILL), Kill(FRAGMENT_KILL));
++        assert_eq!(drain_escalation(false, true, false, COMPUTE_KILL), Kill(COMPUTE_KILL));
++        // Already tried in this handshake.
++        assert_eq!(drain_escalation(false, true, true, FRAGMENT_KILL), FailStop);
++        // Halted firmware: a kill request cannot be consumed.
++        assert_eq!(drain_escalation(true, true, false, FRAGMENT_KILL), FailStop);
++        // Broken transport.
++        assert_eq!(drain_escalation(false, false, false, FRAGMENT_KILL), FailStop);
++    }
+ }

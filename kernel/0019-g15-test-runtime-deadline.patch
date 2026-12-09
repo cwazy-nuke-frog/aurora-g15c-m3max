@@ -1,0 +1,32 @@
+--- a/drivers/gpu/drm/asahi/g15/params.rs
++++ b/drivers/gpu/drm/asahi/g15/params.rs
+@@ -47,7 +47,10 @@
+ 
+ /// Host deadline of a published prefix without progress, ms (at least 100).
+ pub(crate) fn deadline_ms() -> u32 {
+-    module_parameters::g15_deadline_ms.value().max(100)
++    match DEADLINE_MS.load(Ordering::Relaxed) {
++        0 => module_parameters::g15_deadline_ms.value().max(100),
++        ms => ms as u32,
++    }
+ }
+ 
+ /// Compute no-progress budget before the kill, ms.
+@@ -128,6 +131,9 @@
+ /// TEST (0018): runtime override of `g15_compute_deadline_ms` (0 = the module parameter), so a
+ /// compute hang can be left to the firmware's own compute timeouts for longer.
+ static COMPUTE_DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
++/// TEST (0019): runtime override of `g15_deadline_ms` (0 = the module parameter), so the host's
++/// general no-progress deadline does not end a hang before the firmware's own timeouts can.
++static DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+ 
+ fn parse_u64(text: &str) -> Option<u64> {
+     let text = text.trim();
+@@ -249,6 +255,7 @@
+ g15_diag_param!("g15_reinit_gap_us", REINIT_GAP_US, parse_us);
+ g15_diag_param!("g15_pb_refuse_above", PB_REFUSE_ABOVE, parse_blocks);
+ g15_diag_param!("g15_diag_compute_deadline_ms", COMPUTE_DEADLINE_MS, parse_ms);
++g15_diag_param!("g15_diag_deadline_ms", DEADLINE_MS, parse_ms);
+ 
+ fn parse_blocks(text: &str) -> Option<u64> {
+     parse_u64(text).filter(|v| *v <= 4095)

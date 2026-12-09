@@ -1,0 +1,33 @@
+diff -ruN a/drivers/gpu/drm/asahi/g15/params.rs b/drivers/gpu/drm/asahi/g15/params.rs
+--- a/drivers/gpu/drm/asahi/g15/params.rs	2026-12-04 16:06:50.605397844 +0200
++++ b/drivers/gpu/drm/asahi/g15/params.rs	2026-12-04 16:06:50.605813423 +0200
+@@ -111,9 +111,17 @@
+ /// Patch 0014: the minimum time between a recovery's drain and the re-initialization
+ /// ([`super::Firmware::wait_reinit_gap`]); runtime-writable like the switches above.
+ static REINIT_GAP_US: AtomicU64 = AtomicU64::new(5_000);
+-/// Patch 0015 (experiment): refuse PB growth once this many blocks are posted (0 = off, only
+-/// the maximum refuses); runtime-writable like the switches above.
+-static PB_REFUSE_ABOVE: AtomicU64 = AtomicU64::new(0);
++/// Patch 0015: refuse PB growth once this many blocks are posted (0 = off, only the maximum
++/// refuses); runtime-writable like the switches above.
++///
++/// Patch 0016: on by default, 512 blocks below the 4095-block maximum. An explicit refusal
++/// below the maximum makes the firmware partial-render and finish the scene (2026-12-04 on
++/// G15C: refused at 512 and at 3200, above the firmware's own growth maximum 3072, the render
++/// completed with the right result). At the maximum the requests went unanswered after two
++/// refusals and the TA stalled; in a recovery drain that ended in a fail-stop (a runaway DX12
++/// game's leftover renders grew the PB to 4095). With the cap the same drain shape (a hang
++/// with four 3600-block renders queued) recovered 6/6 with no fail-stop.
++static PB_REFUSE_ABOVE: AtomicU64 = AtomicU64::new(3584);
+ 
+ fn parse_u64(text: &str) -> Option<u64> {
+     let text = text.trim();
+@@ -235,7 +243,7 @@
+     parse_u64(text).filter(|v| *v <= 4095)
+ }
+ 
+-/// `g15_pb_refuse_above`: 0 = off.
++/// `g15_pb_refuse_above`: 0 = off (default 3584, patch 0016).
+ pub(crate) fn pb_refuse_above() -> u32 {
+     PB_REFUSE_ABOVE.load(Ordering::Relaxed) as u32
+ }

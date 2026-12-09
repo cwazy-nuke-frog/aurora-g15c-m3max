@@ -1,0 +1,15 @@
+#version 450
+// Counts invocations and records the largest global ID seen, for vkindirect.
+layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
+layout(std430, binding = 0) buffer Out {
+  uint count;
+  uint max_x;
+  uint max_y;
+  uint max_z;
+} o;
+void main() {
+  atomicAdd(o.count, 1u);
+  atomicMax(o.max_x, gl_GlobalInvocationID.x);
+  atomicMax(o.max_y, gl_GlobalInvocationID.y);
+  atomicMax(o.max_z, gl_GlobalInvocationID.z);
+}

@@ -1,0 +1,329 @@
+From 6a82b2a931f6060a0dbbc9a2d7c48359f9588557 Mon Sep 17 00:00:00 2001
+From: cwazyfrog <270934856+cwazy-nuke-frog@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 14:08:48 +0200
+Subject: [PATCH] Request PMP AGX bandwidth scaling on T6034
+
+Port of the 7.2 aurora16-3 patch to 7.3.0.aurora1.
+
+The PMP only raises DCS and fabric for the GPU while its AGX request
+(soc-device record 13) is set. Nothing set it on T6034, so GPU DRAM
+bandwidth stayed near 65 GB/s; with the request it reaches 270-300 GB/s.
+
+Power the GPU through a pmp-agx report entry whose parent is ps_gfx, and
+make such runtime entries wait for a handed-over PMP to start before they
+set their bit, since the PMP start refuses any request beyond its seed.
+
+The PMP acknowledges a request set before the GPU firmware runs but does
+not act on it, as T6030 already found for its AGX vote. Once the G15
+firmware is set up, withdraw and set the report request again
+(apple_pmp_report_reassert).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/apple/t6031-die0.dtsi |  17 +++
+ arch/arm64/boot/dts/apple/t6034.dtsi      |  11 ++
+ drivers/gpu/drm/asahi/g15/boot.rs         |   1 +
+ drivers/gpu/drm/asahi/g15/glue.c          |  12 +++
+ drivers/gpu/drm/asahi/g15/mod.rs          |   4 +
+ drivers/pmdomain/apple/pmp-report.c       | 123 +++++++++++++++++++++-
+ include/linux/soc/apple/pmp-report.h      |   6 ++
+ 7 files changed, 173 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/apple/t6031-die0.dtsi b/arch/arm64/boot/dts/apple/t6031-die0.dtsi
+index c7b18dd430e0..7c5ee7f4d9b9 100644
+--- a/arch/arm64/boot/dts/apple/t6031-die0.dtsi
++++ b/arch/arm64/boot/dts/apple/t6031-die0.dtsi
+@@ -41,6 +41,23 @@ pmp_report: pmp_report@2903c0000 {
+ 		#address-cells = <1>;
+ 		#size-cells = <0>;
+ 
++		/*
++		 * The GPU's request (soc-device record 13, AGX). It lets the PMP
++		 * raise DCS and fabric with the GPU's bandwidth and performance
++		 * state; without it GPU DRAM bandwidth stays near 65 GB/s on
++		 * T6034. The GPU takes it in place of ps_gfx, its parent, where
++		 * the record is known to be AGX.
++		 */
++		pmp_report_agx: report@d {
++			compatible = "apple,t6031-pmp-v2-report-entry",
++			             "apple,t6000-pmp-v2-report-entry";
++			reg = <0xd>;
++			label = "pmp-agx";
++			#power-domain-cells = <0>;
++			power-domains = <&ps_gfx>;
++			status = "disabled";
++		};
++
+ 		pmp_report_ane_sys: report@e {
+ 			compatible = "apple,t6031-pmp-v2-report-entry",
+ 			             "apple,t6000-pmp-v2-report-entry";
+diff --git a/arch/arm64/boot/dts/apple/t6034.dtsi b/arch/arm64/boot/dts/apple/t6034.dtsi
+index 760f61d9bec3..8d754ea521d0 100644
+--- a/arch/arm64/boot/dts/apple/t6034.dtsi
++++ b/arch/arm64/boot/dts/apple/t6034.dtsi
+@@ -14,6 +14,17 @@ / {
+ /* The 30-core GPU is not the T6031's: keep T6031 GPU support off it. */
+ &gpu {
+ 	compatible = "apple,agx-t6034";
++	/*
++	 * Powered through its PMP request, whose parent is ps_gfx: the PMP
++	 * only scales DCS and fabric for the GPU while AGX is requested.
++	 */
++	power-domains = <&pmp_report_agx>;
++	post-init-providers = <&pmp_report_agx>, <&ps_gfx>;
++};
++
++/* T6034's soc-device record 13 is AGX (J516M PMP tunables). */
++&pmp_report_agx {
++	status = "okay";
+ };
+ 
+ // Disable power-states for memory channels not present on the 14-core variant.
+diff --git a/drivers/gpu/drm/asahi/g15/boot.rs b/drivers/gpu/drm/asahi/g15/boot.rs
+index 9fd137a692f9..646c98c16c16 100644
+--- a/drivers/gpu/drm/asahi/g15/boot.rs
++++ b/drivers/gpu/drm/asahi/g15/boot.rs
+@@ -73,6 +73,7 @@ pub(crate) mod glue {
+         pub(crate) fn asahi_g15_display_prepare(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
+         pub(crate) fn asahi_g15_pmp_get(dev: *mut core::ffi::c_void) -> core::ffi::c_int;
+         pub(crate) fn asahi_g15_pmp_ready() -> core::ffi::c_int;
++        pub(crate) fn asahi_g15_pmp_report_ready(dev: *mut core::ffi::c_void);
+         pub(crate) fn asahi_g15_pmp_put(dev: *mut core::ffi::c_void);
+         fn asahi_g15_reserved_uat(index: u32, start: u64, size: u64) -> bool;
+     }
+diff --git a/drivers/gpu/drm/asahi/g15/glue.c b/drivers/gpu/drm/asahi/g15/glue.c
+index 66730228704a..63706da29747 100644
+--- a/drivers/gpu/drm/asahi/g15/glue.c
++++ b/drivers/gpu/drm/asahi/g15/glue.c
+@@ -19,6 +19,7 @@
+ #include <linux/pfn.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/soc/apple/pmp.h>
++#include <linux/soc/apple/pmp-report.h>
+ #include <linux/soc/apple/display.h>
+ 
+ void asahi_g15_sha256(const u8 *data, size_t len, u8 *out);
+@@ -35,6 +36,7 @@ int asahi_g15_pmp_prepare(struct device *dev);
+ int asahi_g15_display_prepare(struct device *dev);
+ int asahi_g15_pmp_get(struct device *dev);
+ int asahi_g15_pmp_ready(void);
++void asahi_g15_pmp_report_ready(struct device *dev);
+ void asahi_g15_pmp_put(struct device *dev);
+ bool asahi_g15_reserved_uat(u32 index, u64 start, u64 size);
+ 
+@@ -201,6 +203,16 @@ int asahi_g15_pmp_ready(void)
+ 	return apple_pmp_t6030_gpu_ready();
+ }
+ 
++/*
++ * A GPU powered through a PMP report entry (T6034's AGX request): set the
++ * request again now that the firmware runs, or the PMP keeps DCS low. A GPU
++ * without one is not affected.
++ */
++void asahi_g15_pmp_report_ready(struct device *dev)
++{
++	apple_pmp_report_reassert(dev);
++}
++
+ /*
+  * Give back the vote of asahi_g15_pmp_get() after a start that failed before
+  * the firmware was touched. The full M3 stack's J514S bridge has no release:
+diff --git a/drivers/gpu/drm/asahi/g15/mod.rs b/drivers/gpu/drm/asahi/g15/mod.rs
+index 05d3b3d5e9e6..d04f8edb466a 100644
+--- a/drivers/gpu/drm/asahi/g15/mod.rs
++++ b/drivers/gpu/drm/asahi/g15/mod.rs
+@@ -563,6 +563,10 @@ fn start_backend(
+         );
+         let result = firmware.init_graphs().and_then(|_| {
+             if cfg.platform != hw::Platform::AdtWithPmp {
++                // A GPU powered through a PMP report entry (T6034 AGX) has the
++                // same need: its request set at power-on is not acted on.
++                // SAFETY: `dev` is the bound GPU device, holding its domain on.
++                unsafe { boot::glue::asahi_g15_pmp_report_ready(shared.dev.as_raw().cast()) };
+                 return Ok(());
+             }
+             // A report before firmware startup is ACKed without enabling bandwidth scaling.
+diff --git a/drivers/pmdomain/apple/pmp-report.c b/drivers/pmdomain/apple/pmp-report.c
+index 02a0fddc314a..468e5f9def26 100644
+--- a/drivers/pmdomain/apple/pmp-report.c
++++ b/drivers/pmdomain/apple/pmp-report.c
+@@ -2773,6 +2773,10 @@ struct apple_pmp_report_entry {
+ 	u32 id;
+ 	/* The PMP does not acknowledge this request (a started PMP only). */
+ 	bool no_ack;
++	/* Requested from probe on (apple,always-on), part of the start seed. */
++	bool always_on;
++	/* Reported once: the PMP did not start, so this request stays unset. */
++	bool start_warned;
+ 	/* Withdrawn for system sleep (apple,release-for-sleep), and now so. */
+ 	bool sleep_release;
+ 	bool released;
+@@ -3399,8 +3403,76 @@ static const struct dev_pm_ops apple_pmp_report_entry_pm_ops = {
+ 				  apple_pmp_report_entry_resume_noirq)
+ };
+ 
++/*
++ * Until a handed-over PMP starts, its request must be exactly the always-on
++ * seed: apple_pmp_start_work() refuses to start it otherwise, and the
++ * display goes with it. A request that follows its domain, such as the GPU's
++ * (AGX), therefore starts the PMP if no one has yet and waits for that start
++ * before it is set, however early its consumer powers up. It returns 0 for a
++ * report whose PMP was not handed over, which is already running.
++ */
++static int apple_pmp_report_entry_wait_start(struct apple_pmp_report_entry *ent)
++{
++	unsigned long timeout = msecs_to_jiffies(PMP_START_BIND_TIMEOUT_MS +
++						 PMP_START_READY_TIMEOUT_MS +
++						 PMP_START_ACK_TIMEOUT_MS);
++	struct apple_pmp_start *st = NULL, *it;
++	int ret;
++
++	scoped_guard(mutex, &apple_pmp_start_mutex) {
++		list_for_each_entry(it, &apple_pmp_starts, list) {
++			if (it->rep->dev->of_node == ent->report_node) {
++				st = it;
++				break;
++			}
++		}
++		if (!st)
++			return 0;
++		if (st->stopping)
++			return -ENODEV;
++		if (completion_done(&st->started))
++			return st->result;
++		if (!st->result && !st->queued) {
++			st->queued = true;
++			queue_work(system_dfl_wq, &st->work);
++		}
++		/* Teardown waits for this waiter, so st stays valid until it is given back. */
++		st->waiters++;
++	}
++
++	ret = wait_for_completion_timeout(&st->started, timeout) ? 0 : -ETIMEDOUT;
++
++	scoped_guard(mutex, &apple_pmp_start_mutex) {
++		if (st->stopping)
++			ret = -ENODEV;
++		else if (!ret)
++			ret = st->result;
++		if (!--st->waiters && st->stopping)
++			complete(&st->waiters_done);
++	}
++	return ret;
++}
++
+ static int apple_pmp_report_entry_power_on(struct generic_pm_domain *genpd)
+ {
++	struct apple_pmp_report_entry *ent = genpd_to_apple_pmp_report_entry(genpd);
++	int ret;
++
++	if (!ent->always_on) {
++		ret = apple_pmp_report_entry_wait_start(ent);
++		if (ret) {
++			/*
++			 * The consumer still powers up through the parent domain; it
++			 * only goes without what this request asks of the PMP.
++			 */
++			if (!ent->start_warned) {
++				ent->start_warned = true;
++				pr_warn("apple-pmp-report: %s not requested: PMP not running (%d)\n",
++					genpd->name, ret);
++			}
++			return 0;
++		}
++	}
+ 	return apple_pmp_report_entry_set_state(genpd, true);
+ }
+ 
+@@ -3409,6 +3481,54 @@ static int apple_pmp_report_entry_power_off(struct generic_pm_domain *genpd)
+ 	return apple_pmp_report_entry_set_state(genpd, false);
+ }
+ 
++/*
++ * The PMP acknowledges a request its consumer makes before that consumer's
++ * firmware has started, but does not act on it: on T6034 an AGX request set
++ * at GPU power-on leaves DCS low and GPU DRAM bandwidth near 65 GB/s, while
++ * the same request withdrawn and set again once the GPU firmware runs gives
++ * about 280 GB/s. A consumer calls this when its firmware is up, while it
++ * holds its domain on, to withdraw and set its request again.
++ *
++ * Returns -ENODEV when @consumer's domain is not a PMP report entry, or its
++ * request was never set because the PMP did not run.
++ */
++int apple_pmp_report_reassert(struct device *consumer)
++{
++	struct apple_pmp_report_entry *ent = NULL;
++	struct platform_device *pdev;
++	struct of_phandle_args args;
++	int ret;
++
++	if (!consumer->of_node ||
++	    of_parse_phandle_with_args(consumer->of_node, "power-domains",
++				       "#power-domain-cells", 0, &args))
++		return -ENODEV;
++	pdev = of_find_device_by_node(args.np);
++	of_node_put(args.np);
++	if (!pdev)
++		return -ENODEV;
++	ent = platform_get_drvdata(pdev);
++	if (!ent || ent->genpd.power_on != apple_pmp_report_entry_power_on ||
++	    ent->always_on || ent->start_warned || READ_ONCE(ent->removed) ||
++	    ent->genpd.status != GENPD_STATE_ON) {
++		ret = -ENODEV;
++		goto out;
++	}
++
++	ret = apple_pmp_report_entry_set_state(&ent->genpd, false);
++	if (!ret)
++		ret = apple_pmp_report_entry_set_state(&ent->genpd, true);
++	if (ret)
++		dev_warn(consumer, "%s request not reasserted: %d\n",
++			 ent->genpd.name, ret);
++	else
++		dev_info(consumer, "%s request reasserted\n", ent->genpd.name);
++out:
++	put_device(&pdev->dev);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(apple_pmp_report_reassert);
++
+ static void apple_pmp_report_entry_free(struct apple_pmp_report_entry *ent)
+ {
+ 	if (ent->native_owner) {
+@@ -3571,7 +3691,8 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
+ 		goto err_free;
+ 	}
+ 
+-	if (of_property_read_bool(node, "apple,always-on")) {
++	ent->always_on = of_property_read_bool(node, "apple,always-on");
++	if (ent->always_on) {
+ 		ent->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
+ 		ret = apple_pmp_report_entry_set_state(&ent->genpd, true);
+ 		if (ret && ent->native_owner)
+diff --git a/include/linux/soc/apple/pmp-report.h b/include/linux/soc/apple/pmp-report.h
+index 75bad2f85343..580e5af1760c 100644
+--- a/include/linux/soc/apple/pmp-report.h
++++ b/include/linux/soc/apple/pmp-report.h
+@@ -27,6 +27,7 @@ int apple_pmp_report_set_t6030_gfx(struct device *supplier, bool enable);
+ int apple_pmp_report_wait_ready(struct device_node *entry, unsigned long timeout);
+ int apple_pmp_report_fast_die_effort(const struct device_node *np,
+ 				     unsigned int lane, u8 *effort);
++int apple_pmp_report_reassert(struct device *consumer);
+ void apple_pmp_report_sleep(struct device *pmp, bool at_commit);
+ void apple_pmp_report_wake(struct device *pmp, bool lost_power);
+ int apple_pmp_report_entry_request(const struct device_node *entry, bool enable);
+@@ -144,6 +145,11 @@ static inline int apple_pmp_report_set_request(const struct device_node *report_
+ static inline void apple_pmp_floor_gpu_activity(bool busy)
+ {
+ }
++
++static inline int apple_pmp_report_reassert(struct device *consumer)
++{
++	return -ENODEV;
++}
+ #endif
+ 
+ #endif /* _LINUX_SOC_APPLE_PMP_REPORT_H_ */
+-- 
+2.56.0
+

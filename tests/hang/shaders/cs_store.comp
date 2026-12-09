@@ -1,0 +1,14 @@
+#version 450
+// vkindirect variant: no atomics; the last invocation of each group in x writes 1 per
+// group slot, and the CPU counts groups. Workgroup-local barrier included.
+layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
+layout(std430, binding = 0) buffer Out { uint count; uint max_x; uint max_y; uint max_z; uint slot[]; } o;
+shared uint s;
+void main() {
+  if (gl_LocalInvocationIndex == 0u) s = 0u;
+  barrier();
+  atomicAdd(s, 1u);
+  barrier();
+  uint g = gl_WorkGroupID.x + gl_NumWorkGroups.x * (gl_WorkGroupID.y + gl_NumWorkGroups.y * gl_WorkGroupID.z);
+  if (gl_LocalInvocationIndex == 0u) o.slot[g] = s;
+}

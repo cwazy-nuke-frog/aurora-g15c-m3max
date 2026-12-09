@@ -1,0 +1,22 @@
+diff --git w/src/asahi/lib/agx3_compute_program_core.h w/src/asahi/lib/agx3_compute_program_core.h
+index e82903963c7..c12bd7c511e 100644
+--- w/src/asahi/lib/agx3_compute_program_core.h
++++ w/src/asahi/lib/agx3_compute_program_core.h
+@@ -117,10 +117,16 @@ struct agx3_compute_program {
+  * no other launch spanning clusters before the barrier. */
+ #define AGX3_G15C_CLUSTER_SPILL_MAX_LOCAL 768u
+ 
++/* Off: the hangs above were the state a compute kill left the GPU in (the
++ * kernel rebuilt the compute pool with 8 of its 22 pools after every kill).
++ * With the kernel's pool-table entry count fixed, every probed pattern and the
++ * compute, geometry and tessellation CTS pass without the spill after kills,
++ * and the spill only cost 8-42% per small launch. */
+ static inline bool
+ agx3_g15c_cluster_spill(enum agx_chip chip)
+ {
+-   return chip == AGX_CHIP_G15C;
++   (void)chip;
++   return false;
+ }
+ 
+ /* Caller-owned CPU mapping of one GPU allocation.  Apple writes the dynamic

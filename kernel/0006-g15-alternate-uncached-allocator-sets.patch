@@ -1,0 +1,129 @@
+diff --git i/drivers/gpu/drm/asahi/asahi_core.rs w/drivers/gpu/drm/asahi/asahi_core.rs
+index bd69152c3ce7..df281a59e3f3 100644
+--- i/drivers/gpu/drm/asahi/asahi_core.rs
++++ w/drivers/gpu/drm/asahi/asahi_core.rs
+@@ -220,6 +220,10 @@ fn init(module: &'static kernel::ThisModule) -> impl PinInit<Self, Error> {
+             default: 1,
+             description: "G15: answer firmware halts with the halt/resume handshake (0: fail-stop)",
+         },
++        g15_rebuild_alternate: u32 {
++            default: 1,
++            description: "G15: after the first allocator rebuild, later rebuilds alternate between two uncached sets instead of rewriting the live one in place (0: in place)",
++        },
+         g15_stream_gate: u32 {
+             default: 1,
+             description: "G15: admit only known CDM/VDM stream records (0: bring-up only)",
+diff --git i/drivers/gpu/drm/asahi/g15/params.rs w/drivers/gpu/drm/asahi/g15/params.rs
+index c2c348647506..7e140593e183 100644
+--- i/drivers/gpu/drm/asahi/g15/params.rs
++++ w/drivers/gpu/drm/asahi/g15/params.rs
+@@ -77,6 +77,11 @@ pub(crate) fn recovery() -> bool {
+     module_parameters::g15_recovery.value() != 0
+ }
+ 
++/// Whether allocator rebuilds after the first alternate between two uncached sets.
++pub(crate) fn rebuild_alternate() -> bool {
++    module_parameters::g15_rebuild_alternate.value() != 0
++}
++
+ /// Whether the CDM/VDM stream gates are on.
+ pub(crate) fn stream_gate() -> bool {
+     module_parameters::g15_stream_gate.value() != 0
+diff --git i/drivers/gpu/drm/asahi/g15/pools.rs w/drivers/gpu/drm/asahi/g15/pools.rs
+index 668d7b408dcc..02e2acab9b49 100644
+--- i/drivers/gpu/drm/asahi/g15/pools.rs
++++ w/drivers/gpu/drm/asahi/g15/pools.rs
+@@ -44,7 +44,12 @@
+ //!   requests (epoch gate).
+ //! - Managers ASC-cached with an uncached spare set allocated with the graph; the first
+ //!   recovered render abort swaps to the spare and never rewrites the cached set (the ASC may
+-//!   still hold dirty lines of it); later aborts rewrite the spare in place. block_ctl stays
++//!   still hold dirty lines of it). Later aborts move between that spare and a second
++//!   uncached set (`g15_rebuild_alternate`; 0: rewrite the spare in place). In place, the first
++//!   render after a recovery that answered a further halt timed out every time (5/5, the
++//!   bystander's FS after its TA finished); after a move to a fresh set it did not. So the
++//!   firmware apparently still uses the abandoned set's state for a while after the second
++//!   abort; alternating gives it a full recovery cycle before that set is rewritten. block_ctl stays
+ //!   uncached when growth is on (a live host producer).
+ //!
+ //! The engine uses: [`Firmware::init_render_pools`] (render graph init: `false`; the priming
+@@ -186,6 +191,8 @@ pub(crate) struct Pools {
+     spare: Option<AllocatorSet>,
+     /// The spare set has not been used yet.
+     spare_ready: bool,
++    /// The second uncached set later rebuilds alternate with (only with `manager_cached`).
++    alt: Option<AllocatorSet>,
+     pb_pages: Arc<FwObject>,
+     pb_blocks: Arc<FwObject>,
+     /// The PB backing chunks, from the heap base (chunk `i` at [`chunk_gva`]`(i)`). Its
+@@ -356,12 +363,12 @@ pub(crate) fn new(dev: &AsahiDevice, objects: &mut Objects) -> Result<Self> {
+             pb_manager,
+         };
+         // The uncached spare set for the first rebuild after an abort (manager_cached).
+-        let spare = if tuning::MANAGER_CACHED {
++        let uncached = |objects: &mut Objects| -> Result<AllocatorSet> {
+             let m0 = small(objects, uma_manager::SIZE, Class::Shared)?;
+             let c0 = small(objects, counter::SIZE, Class::Shared)?;
+             let m1 = small(objects, uma_manager::SIZE, Class::Shared)?;
+             let c1 = small(objects, counter::SIZE, Class::Shared)?;
+-            Some(AllocatorSet {
++            Ok(AllocatorSet {
+                 uma_manager: [m0, m1],
+                 uma_counter: [c0, c1],
+                 block_ctl: small(objects, block_ctl::SIZE, Class::Fw)?,
+@@ -370,8 +377,11 @@ pub(crate) fn new(dev: &AsahiDevice, objects: &mut Objects) -> Result<Self> {
+                 scene_list: small(objects, buffer::SCENE_LIST_SIZE, Class::Shared)?,
+                 pb_manager: small(objects, pb_manager::SIZE, Class::Fw)?,
+             })
++        };
++        let (spare, alt) = if tuning::MANAGER_CACHED {
++            (Some(uncached(objects)?), Some(uncached(objects)?))
+         } else {
+-            None
++            (None, None)
+         };
+         let pb_pages = alloc(
+             objects,
+@@ -414,6 +424,7 @@ pub(crate) fn new(dev: &AsahiDevice, objects: &mut Objects) -> Result<Self> {
+             live,
+             spare_ready: spare.is_some(),
+             spare,
++            alt,
+             pb_pages,
+             pb_blocks,
+             chunks,
+@@ -441,6 +452,20 @@ fn take_spare(&mut self) {
+         );
+     }
+ 
++    /// Later rebuilds (`g15_rebuild_alternate`): swaps the live uncached set with the other
++    /// one, abandoned at the rebuild before, which [`Self::init`] then rewrites. The retained
++    /// cached set (in `spare`) is never touched.
++    fn take_alt(&mut self) {
++        if let Some(alt) = self.alt.as_mut() {
++            core::mem::swap(&mut self.live, alt);
++            dev_info!(
++                self.dev,
++                "render allocators moved to the other uncached set (pb_manager 0x{:x})\n",
++                self.live.pb_manager.va
++            );
++        }
++    }
++
+     /// Writes the initial allocator state: UMA pools, freelists and managers; the PB lists,
+     /// manager and counters. The firmware owns them once published; rewritten (zeroed first)
+     /// only after a recovered render abort, followed by a fresh InitBM.
+@@ -800,10 +825,12 @@ fn free_backing(&mut self) -> usize {
+ 
+     /// (Re)initializes the render UMA managers, PB lists and PB manager. `rebuild`: the priming
+     /// prefix after a recovered abort: the first one moves to the uncached spare set, later
+-    /// ones rewrite it in place.
++    /// ones alternate between it and a second uncached set (or rewrite it in place).
+     pub(crate) fn init_render_pools(&mut self, rebuild: bool) -> Result {
+         if rebuild && self.pools.spare_ready {
+             self.pools.take_spare();
++        } else if rebuild && super::params::rebuild_alternate() {
++            self.pools.take_alt();
+         }
+         self.pools.init()
+     }

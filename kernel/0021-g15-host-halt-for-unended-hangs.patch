@@ -1,0 +1,165 @@
+--- a/drivers/gpu/drm/asahi/g15/hw.rs
++++ b/drivers/gpu/drm/asahi/g15/hw.rs
+@@ -509,6 +509,12 @@
+     pub(crate) const INITDATA_ADDR_MASK: u64 = 0xfffffffffff;
+     /// Firmware message requesting that the receive rings be drained.
+     pub(crate) const RING_SERVICE: u64 = 0x0042 << 48;
++    /// Host request on [`DOORBELL`] that the firmware halt for a host recovery, as for a hang it
++    /// detected itself: `HOST_HALT | halt counter`. The firmware acts only if the counter equals
++    /// its current Control `HALT_COUNT` (a request from before a halt is ignored).
++    pub(crate) const HOST_HALT: u64 = 0x0085 << 48;
++    /// Counter bits carried by [`HOST_HALT`].
++    pub(crate) const HOST_HALT_COUNT_MASK: u64 = 0xfffffffffff;
+ }
+ 
+ /// Fixed per-VM client placement, identical in every VM, inside [`CLIENT_APERTURE`], plus the
+--- a/drivers/gpu/drm/asahi/g15/params.rs
++++ b/drivers/gpu/drm/asahi/g15/params.rs
+@@ -134,6 +134,9 @@
+ /// TEST (0019): runtime override of `g15_deadline_ms` (0 = the module parameter), so the host's
+ /// general no-progress deadline does not end a hang before the firmware's own timeouts can.
+ static DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
++/// TEST (0021): 1 = the host deadline arms the fragment request even for a compute hang, so the
++/// kill has no effect and the host halt request path runs (0 = normal choice).
++static FORCE_FRAGMENT_KILL: AtomicU64 = AtomicU64::new(0);
+ 
+ fn parse_u64(text: &str) -> Option<u64> {
+     let text = text.trim();
+@@ -256,6 +259,16 @@
+ g15_diag_param!("g15_pb_refuse_above", PB_REFUSE_ABOVE, parse_blocks);
+ g15_diag_param!("g15_diag_compute_deadline_ms", COMPUTE_DEADLINE_MS, parse_ms);
+ g15_diag_param!("g15_diag_deadline_ms", DEADLINE_MS, parse_ms);
++g15_diag_param!("g15_diag_force_fragment_kill", FORCE_FRAGMENT_KILL, parse_bool);
++
++fn parse_bool(text: &str) -> Option<u64> {
++    parse_u64(text).filter(|v| *v <= 1)
++}
++
++/// TEST (0021): [`FORCE_FRAGMENT_KILL`].
++pub(crate) fn force_fragment_kill() -> bool {
++    FORCE_FRAGMENT_KILL.load(Ordering::Relaxed) != 0
++}
+ 
+ fn parse_blocks(text: &str) -> Option<u64> {
+     parse_u64(text).filter(|v| *v <= 4095)
+--- a/drivers/gpu/drm/asahi/g15/recovery.rs
++++ b/drivers/gpu/drm/asahi/g15/recovery.rs
+@@ -26,10 +26,14 @@
+ //!   fs_resync and reinit so the next first TA waits on the FS stamp actually reached and an
+ //!   exclusive priming prefix rebuilds the render allocators. A firmware error with nothing
+ //!   published is answered and blames nobody.
++//! - Host halt: a deadline without a firmware event whose kill did not end the work (a TA
++//!   stalled on refused PB growth asks again forever and is not timed out by the firmware)
++//!   sends [`hw::ep::HOST_HALT`]; the firmware halts as for a hang it detected, and the
++//!   handshake above recovers.
+ //! - Fail-stop (latched until reboot, every VM EIO, published owners retained): publication
+-//!   error after a queue WRITE advanced; recovery off, RTKit crash, no halt, resume not
+-//!   consumed, not drained, more than 4 further halts, failed disarm; deadline without event
+-//!   and no effective kill; class-0 compute hang; unanswerable TA stall.
++//!   error after a queue WRITE advanced; recovery off, RTKit crash, no halt (also after a host
++//!   halt request), resume not consumed, not drained, more than 4 further halts, failed
++//!   disarm; class-0 compute hang.
+ //!
+ //! # The poll pass (poll.rs)
+ //!
+@@ -58,7 +62,7 @@
+ 
+ use super::fw::channels::{devctl, DevCtl, RING_SLOTS};
+ use super::fw::initdata::{control, globals};
+-use super::hw::{sizes, tuning};
++use super::hw::{self, sizes, tuning};
+ use super::job::{Completions, Job, OwnerOf};
+ use super::{params, Firmware};
+ 
+@@ -150,6 +154,9 @@
+     pub(crate) drain_timeouts: u64,
+     /// Drain stalls answered with a kill request before giving up (debugfs `drain_kills`).
+     pub(crate) drain_kills: u64,
++    /// Host halt requests sent for a hang with no firmware event and no effective kill
++    /// (debugfs `host_halts`).
++    pub(crate) host_halts: u64,
+     /// The last recovery answered a further halt: the firmware state after it is suspect, so a
+     /// timeout of the next prefix blames nobody permanently. Cleared by any good retirement.
+     pub(crate) probation: bool,
+@@ -179,6 +186,7 @@
+             resume_timeouts: 0,
+             drain_timeouts: 0,
+             drain_kills: 0,
++            host_halts: 0,
+             probation: false,
+             halts: 0,
+             collateral: 0,
+@@ -357,6 +365,20 @@
+     /// anything is published; if it cannot be, the GPU stops. Anything else fail-stops.
+     fn fail_or_recover(&mut self, recover: bool, fault: bool, done: &mut Completions) -> Result {
+         let flight = !self.engine.flights.is_empty();
++        // A hang the firmware reports nothing about and an armed kill did not end (a tiler
++        // stalled on refused PB growth asks again forever and is not timed out): ask the
++        // firmware to halt, then recover as for a hang it detected itself.
++        let mut recover = recover;
++        if !recover
++            && !fault
++            && flight
++            && params::recovery()
++            && self.transport_error().is_none()
++            && !self.new_errors()
++            && self.host_halt().is_ok()
++        {
++            recover = true;
++        }
+         let ctx = self.engine.flights.first().map_or(0, |f| f.job.slot());
+         let owner = OwnerOf(self.engine.flights.first().map(|f| f.job.owner));
+         self.report(if flight {
+@@ -420,6 +442,23 @@
+         Err(error)
+     }
+ 
++    /// Asks the firmware to halt for a host recovery: [`hw::ep::HOST_HALT`] with the current
++    /// Control `HALT_COUNT`. The handshake then waits for the halt as after a firmware event.
++    fn host_halt(&mut self) -> Result {
++        let low = u64::from(self.control_r32(control::HALT_COUNT)?);
++        let high = u64::from(self.control_r32(control::HALT_COUNT + 4)?);
++        let count = ((high << 32) | low) & hw::ep::HOST_HALT_COUNT_MASK;
++        let ret = self.session.send(hw::ep::DOORBELL, hw::ep::HOST_HALT | count);
++        self.recovery.host_halts += 1;
++        dev_warn!(
++            self.dev(),
++            "recovery: no firmware event and the kill did not end the work: host halt request (halt_count={:#x}): {}\n",
++            count,
++            errno(&ret)
++        );
++        ret
++    }
++
+     /// Stops the backend until reboot: restores an armed divisor if possible, latches the
+     /// failure, fails and retains every published prefix, fails every live VM with EIO and
+     /// fails the pending jobs (retaining those partly published). The caller returns the error
+@@ -495,6 +534,9 @@
+ 
+     /// The divisor the host deadline arms for the oldest prefix.
+     fn kill_offset_now(&self) -> usize {
++        if params::force_fragment_kill() {
++            return logic::FRAGMENT_KILL;
++        }
+         let observed = self.observe().unwrap_or_default();
+         logic::kill_offset(&self.receipts(0), &self.tail(), &observed)
+     }
+--- a/drivers/gpu/drm/asahi/g15/poll.rs
++++ b/drivers/gpu/drm/asahi/g15/poll.rs
+@@ -886,13 +886,14 @@
+         )?;
+         writeln!(
+             f,
+-            "failstops {} halt_timeouts {} resume_timeouts {} drain_timeouts {} collateral {} drain_kills {}",
++            "failstops {} halt_timeouts {} resume_timeouts {} drain_timeouts {} collateral {} drain_kills {} host_halts {}",
+             r.failstops,
+             r.halt_timeouts,
+             r.resume_timeouts,
+             r.drain_timeouts,
+             r.collateral,
+-            r.drain_kills
++            r.drain_kills,
++            r.host_halts
+         )?;
+         writeln!(
+             f,

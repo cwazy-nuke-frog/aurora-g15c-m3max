@@ -1,0 +1,32 @@
+From: cwazyfrog <270934856+cwazy-nuke-frog@users.noreply.github.com>
+Subject: [PATCH] arm64: dts: apple: j516m: allow manual fan control
+
+Same as the M4 J614/J616: the SMC takes a manual fan speed once unlocked
+and hands the fans back to system mode when the request is dropped.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git i/arch/arm64/boot/dts/apple/t6034-j516m.dts w/arch/arm64/boot/dts/apple/t6034-j516m.dts
+index 4b617269f7ad..39d623444ab7 100644
+--- i/arch/arm64/boot/dts/apple/t6034-j516m.dts
++++ w/arch/arm64/boot/dts/apple/t6034-j516m.dts
+@@ -85,3 +85,19 @@ &clk_disp0 {
+ 	 */
+ 	clock-frequency = <400000000>;
+ };
++
++/*
++ * The SMC accepts a manual speed for both fans once its fan test key
++ * unlocks them, as on the M4 J614/J616, and returns them to system mode
++ * when the request is dropped (fanX_target = 0). Verified on 7.2 with
++ * macsmc_hwmon.fan_control=1.
++ */
++&smc_hwmon {
++	fan-F0Ac {
++		apple,fan-manual-control;
++	};
++
++	fan-F1Ac {
++		apple,fan-manual-control;
++	};
++};

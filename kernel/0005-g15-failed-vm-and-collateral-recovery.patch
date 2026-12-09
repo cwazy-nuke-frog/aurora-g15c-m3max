@@ -1,0 +1,172 @@
+--- a/drivers/gpu/drm/asahi/g15/job.rs
++++ b/drivers/gpu/drm/asahi/g15/job.rs
+@@ -117,6 +117,9 @@
+     _guard: mmu::VmJobGuard,
+     /// Pushed to the scheduler: from now on the job counts as submitted work of its VM.
+     accepted: AtomicBool,
++    /// Failed as collateral of another client's hang: the failure is reported but does not
++    /// poison the VM ([`Job::mark_collateral`]).
++    collateral: AtomicBool,
+     /// Handed to the engine (or refused at `run`): the scheduler no longer cancels it.
+     started: AtomicBool,
+ }
+@@ -146,6 +149,7 @@
+                 _timestamps: timestamps,
+                 _guard: guard,
+                 accepted: AtomicBool::new(false),
++                collateral: AtomicBool::new(false),
+                 started: AtomicBool::new(false),
+             }),
+             GFP_KERNEL,
+@@ -184,6 +188,12 @@
+         self.finish(result, true);
+     }
+ 
++    /// Its coming failure is collateral of another client's hang (the first render after a
++    /// recovery that answered a further halt timed out): report it, keep the VM usable.
++    pub(crate) fn mark_collateral(&self) {
++        self.collateral.store(true, Ordering::Release);
++    }
++
+     /// Completes the job; `engine`: the engine had it, so a failure quarantines its mappings.
+     /// ECANCELED (never-run work at queue teardown) is only reported, not sticky.
+     #[track_caller]
+@@ -199,7 +209,11 @@
+                     // Before the error fence becomes visible (G17's rule).
+                     self._guard.quarantine();
+                 }
+-                self.vm.status.record(error);
++                if self.collateral.load(Ordering::Acquire) {
++                    self.vm.status.report_failure(error);
++                } else {
++                    self.vm.status.record(error);
++                }
+             }
+         }
+         if result.is_ok() || !engine {
+--- a/drivers/gpu/drm/asahi/g15/poll.rs
++++ b/drivers/gpu/drm/asahi/g15/poll.rs
+@@ -439,6 +439,7 @@
+         };
+         if result.is_ok() {
+             self.stat_retire(&f);
++            self.recovery.probation = false;
+         }
+         self.slots.release(&mut f.claims); // after the stats read its timestamp cells
+         if f.rebuild {
+@@ -717,8 +718,8 @@
+         )?;
+         writeln!(
+             f,
+-            "failstops {} halt_timeouts {} resume_timeouts {} drain_timeouts {}",
+-            r.failstops, r.halt_timeouts, r.resume_timeouts, r.drain_timeouts
++            "failstops {} halt_timeouts {} resume_timeouts {} drain_timeouts {} collateral {}",
++            r.failstops, r.halt_timeouts, r.resume_timeouts, r.drain_timeouts, r.collateral
+         )?;
+         writeln!(
+             f,
+--- a/drivers/gpu/drm/asahi/g15/recovery.rs
++++ b/drivers/gpu/drm/asahi/g15/recovery.rs
+@@ -144,6 +144,13 @@
+     pub(crate) halt_timeouts: u64,
+     pub(crate) resume_timeouts: u64,
+     pub(crate) drain_timeouts: u64,
++    /// The last recovery answered a further halt: the firmware state after it is suspect, so a
++    /// timeout of the next prefix blames nobody permanently. Cleared by any good retirement.
++    pub(crate) probation: bool,
++    /// Further halts answered by the current handshake.
++    halts: u32,
++    /// Statistics: prefixes failed as collateral under probation.
++    pub(crate) collateral: u64,
+ }
+ 
+ impl Recovery {
+@@ -164,6 +171,9 @@
+             halt_timeouts: 0,
+             resume_timeouts: 0,
+             drain_timeouts: 0,
++            probation: false,
++            halts: 0,
++            collateral: 0,
+         }
+     }
+ 
+@@ -346,6 +356,7 @@
+             "firmware error with no prefix published"
+         });
+         let render = (0..self.engine.flights.len()).any(|i| self.receipts(i).renders != 0);
++        let probation = core::mem::take(&mut self.recovery.probation);
+         if recover {
+             let (error, mut recovered) = self.recover();
+             if recovered && self.preempt_disarm().is_err() {
+@@ -358,12 +369,30 @@
+                     self.recovery.fs_resync = true;
+                     self.recovery.reinit = true;
+                 }
++                // A timeout right after a recovery that answered a further halt is blamed on
++                // the suspect firmware state, not on the client that happened to run next.
++                let collateral = probation && error == ETIMEDOUT;
++                if collateral {
++                    self.recovery.collateral += 1;
++                    for flight in self.engine.flights.iter() {
++                        flight.job.mark_collateral();
++                        for job in flight.group.iter() {
++                            job.mark_collateral();
++                        }
++                    }
++                }
++                self.recovery.probation = self.recovery.halts != 0;
+                 dev_warn!(
+                     self.dev(),
+-                    "recovered: ctx {} ({}) submission failed with {}\n",
++                    "recovered: ctx {} ({}) submission failed with {}{}\n",
+                     ctx,
+                     owner,
+-                    error.to_errno()
++                    error.to_errno(),
++                    if collateral {
++                        " (collateral of the previous recovery: VM kept)"
++                    } else {
++                        ""
++                    }
+                 );
+                 // The failing client's VM is lost; other clients continue.
+                 while !self.engine.flights.is_empty() {
+@@ -673,6 +702,7 @@
+         // waited on the aborted FS hitting a firmware compute timeout): its own halt is
+         // answered the same way, a bounded number of times, and the drain continues.
+         let mut halts = 0;
++        self.recovery.halts = 0;
+         let mut t = 0;
+         while t < logic::DRAIN_POLLS && !self.drained() {
+             let _ = self.drain_rings();
+@@ -681,6 +711,7 @@
+                 && halts < logic::FURTHER_HALTS
+             {
+                 halts += 1;
++                self.recovery.halts = halts;
+                 self.recover_snapshot("halted again");
+                 if !self.acknowledge_halt()?.0 {
+                     dev_err!(
+--- a/drivers/gpu/drm/asahi/g15/engine.rs
++++ b/drivers/gpu/drm/asahi/g15/engine.rs
+@@ -633,6 +633,19 @@
+             let affine = self.engine.pick_affine(rr, max_inflight, now);
+             let behind = !self.engine.flights.is_empty();
+             let job = self.engine.pending[affine.unwrap_or(rr)].clone();
++            // A job of a VM that already failed (accepted before its hang was recovered) is
++            // never published: it would run the same broken work again.
++            if job.vm.status.get() != 0 && job.progress.sent() == 0 {
++                dev_info!(
++                    self.graph.dev.as_ref(),
++                    "G15: not publishing job {} ({}) of a failed VM\n",
++                    job.id,
++                    job.owner
++                );
++                self.engine.unpend(&job);
++                complete(done, &job, Err(EIO));
++                continue;
++            }
+             // Inside a renumbering margin nothing is published behind a flight: the flights
+             // drain and the next publication renumbers the stamps while idle (once every ~8.7M
+             // renders or ~4.0M computes with margins of 100000).

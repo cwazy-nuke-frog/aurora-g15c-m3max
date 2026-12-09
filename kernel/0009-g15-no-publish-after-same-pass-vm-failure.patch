@@ -1,0 +1,57 @@
+g15: do not publish a job of a VM whose failure was retired in the same poll pass
+
+The failed-VM skip (0005) checks vm.status, but Job::complete latches it only in
+complete_all(), after the device lock is dropped. The poll pass that recovers a hang
+runs publish() before that, so the failed client's next queued job was still
+published, as the exclusive allocator-rebuild (InitBM) prefix. After grow-queued
+recoveries it faulted 1-3 ms later in its own context (write unmapped level 0, VA
+0x1000000200/0x400); on 11-24 19:42 the next client's (Hyprland's) render instead
+got a TA error 14 ms after such a recovery, was blamed, and Hyprland aborted.
+publish() now also treats a non-collateral failure of the job's VM in `done` as failed.
+
+--- a/drivers/gpu/drm/asahi/g15/engine.rs
++++ b/drivers/gpu/drm/asahi/g15/engine.rs
+@@ -567,6 +567,14 @@
+     (0..job.progress.count()).all(|k| !is_render(job, k))
+ }
+ 
++/// A job of `vm` failed in this pass (it is in `done`), not as collateral: [`Job::complete`]
++/// latches the VM's status only after the device lock is dropped.
++fn vm_failing(done: &Completions, vm: &super::vm::VmState) -> bool {
++    done.iter().any(|(job, result)| {
++        result.is_err() && !job.is_collateral() && core::ptr::eq(&*job.vm, vm)
++    })
++}
++
+ /// Pushes a job's completion; [`Job::complete`] only acts the first time.
+ pub(crate) fn complete(done: &mut Completions, job: &Arc<Job>, result: Result) {
+     if done.push((job.clone(), result), GFP_KERNEL).is_err() {
+@@ -634,8 +642,12 @@
+             let behind = !self.engine.flights.is_empty();
+             let job = self.engine.pending[affine.unwrap_or(rr)].clone();
+             // A job of a VM that already failed (accepted before its hang was recovered) is
+-            // never published: it would run the same broken work again.
+-            if job.vm.status.get() != 0 && job.progress.sent() == 0 {
++            // never published: it would run the same broken work again. The VM's status is
++            // latched only when `done` completes, after the device lock is dropped, so a failure
++            // retired earlier in this same pass (the recovery itself) is found in `done`.
++            if job.progress.sent() == 0
++                && (job.vm.status.get() != 0 || vm_failing(done, &job.vm))
++            {
+                 dev_info!(
+                     self.graph.dev.as_ref(),
+                     "G15: not publishing job {} ({}) of a failed VM\n",
+--- a/drivers/gpu/drm/asahi/g15/job.rs
++++ b/drivers/gpu/drm/asahi/g15/job.rs
+@@ -194,6 +194,11 @@
+         self.collateral.store(true, Ordering::Release);
+     }
+ 
++    /// The job was marked as collateral ([`Self::mark_collateral`]).
++    pub(crate) fn is_collateral(&self) -> bool {
++        self.collateral.load(Ordering::Acquire)
++    }
++
+     /// Completes the job; `engine`: the engine had it, so a failure quarantines its mappings.
+     /// ECANCELED (never-run work at queue teardown) is only reported, not sticky.
+     #[track_caller]

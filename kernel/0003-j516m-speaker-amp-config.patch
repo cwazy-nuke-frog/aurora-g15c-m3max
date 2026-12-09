@@ -1,0 +1,57 @@
+--- a/arch/arm64/boot/dts/apple/t6034-j516m.dts
++++ b/arch/arm64/boot/dts/apple/t6034-j516m.dts
+@@ -101,3 +101,54 @@
+ 		apple,fan-manual-control;
+ 	};
+ };
++
++/*
++ * Speaker amp configuration from this Mac's ADT (/arm-io/i2c3/audio-speaker@38
++ * and its speaker1..5 amps), as aura's kboot_audio.c copies it: the group-wide
++ * bop and DC blocker settings go to every amp; speaker-config (operating level
++ * and slots) and amp-tx-zd-config have one row per amp in the group's order
++ * 0x38, speaker1 0x3b, speaker2 0x39, speaker3 0x3c, speaker4 0x3a,
++ * speaker5 0x3d. The 7.3 macaudio driver keeps the speakers off without
++ * apple,speaker-config, and m1n1 1.6.1 does not pass it.
++ */
++&speaker_left_woof1 {	/* 0x38 */
++	apple,speaker-config = [00 0f 00 02];
++	apple,amp-tx-zd-config = [f0 f0 f0 ff 00 00 00 00];
++	apple,bop-config = [01 32 02 22 83 2d 80 02 06 32 46 30 02 06 38 40 30 02 06 3e 37 30 ff e6];
++	apple,amp-dcblocker-config = [01 41 00 00];
++};
++
++&speaker_right_woof1 {	/* 0x3b */
++	apple,speaker-config = [01 0f 04 06];
++	apple,amp-tx-zd-config = [0f 0f 0f ff 00 00 00 00];
++	apple,bop-config = [01 32 02 22 83 2d 80 02 06 32 46 30 02 06 38 40 30 02 06 3e 37 30 ff e6];
++	apple,amp-dcblocker-config = [01 41 00 00];
++};
++
++&speaker_left_woof2 {	/* 0x39 */
++	apple,speaker-config = [02 0f 08 0a];
++	apple,amp-tx-zd-config = [00 00 00 00 00 00 00 00];
++	apple,bop-config = [01 32 02 22 83 2d 80 02 06 32 46 30 02 06 38 40 30 02 06 3e 37 30 ff e6];
++	apple,amp-dcblocker-config = [01 41 00 00];
++};
++
++&speaker_right_woof2 {	/* 0x3c */
++	apple,speaker-config = [03 0f 0c 0e];
++	apple,amp-tx-zd-config = [00 00 00 00 00 00 00 00];
++	apple,bop-config = [01 32 02 22 83 2d 80 02 06 32 46 30 02 06 38 40 30 02 06 3e 37 30 ff e6];
++	apple,amp-dcblocker-config = [01 41 00 00];
++};
++
++&speaker_left_tweet {	/* 0x3a */
++	apple,speaker-config = [04 0f 10 12];
++	apple,amp-tx-zd-config = [00 00 00 00 00 00 00 00];
++	apple,bop-config = [01 32 02 22 83 2d 80 02 06 32 46 30 02 06 38 40 30 02 06 3e 37 30 ff e6];
++	apple,amp-dcblocker-config = [01 41 00 00];
++};
++
++&speaker_right_tweet {	/* 0x3d */
++	apple,speaker-config = [05 0f 14 16];
++	apple,amp-tx-zd-config = [00 00 00 00 00 00 00 00];
++	apple,bop-config = [01 32 02 22 83 2d 80 02 06 32 46 30 02 06 38 40 30 02 06 3e 37 30 ff e6];
++	apple,amp-dcblocker-config = [01 41 00 00];
++};

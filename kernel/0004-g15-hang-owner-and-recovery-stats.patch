@@ -1,0 +1,268 @@
+diff --git i/drivers/gpu/drm/asahi/g15/job.rs w/drivers/gpu/drm/asahi/g15/job.rs
+index a93b6039cc46..6b2c5f97ebe4 100644
+--- i/drivers/gpu/drm/asahi/g15/job.rs
++++ w/drivers/gpu/drm/asahi/g15/job.rs
+@@ -38,11 +38,64 @@
+ use super::{command::Command, fence::JobFence, hw, queue::QueueState, vm::VmState, Shared};
+ use crate::mmu;
+ 
++/// The submitting process, for hang and recovery logs.
++#[derive(Clone, Copy)]
++pub(crate) struct Owner {
++    pub(crate) tgid: i32,
++    comm: [u8; 16],
++}
++
++impl Owner {
++    /// The calling process (its thread-group leader). Called in the SUBMIT ioctl.
++    fn current() -> Self {
++        let task = kernel::current!();
++        let leader = task.group_leader();
++        // SAFETY: `leader` is a live task_struct; `comm` is a fixed 16-byte array that is only
++        // ever rewritten in place NUL-terminated, so a racy copy is at worst a mixed name, as
++        // with get_task_comm().
++        let raw = unsafe { (*leader.as_ptr()).comm };
++        let mut comm = [0u8; 16];
++        for (dst, src) in comm.iter_mut().zip(raw.iter()) {
++            *dst = *src as u8;
++        }
++        comm[15] = 0;
++        Self {
++            tgid: task.tgid(),
++            comm,
++        }
++    }
++
++    pub(crate) fn comm(&self) -> &str {
++        let len = self.comm.iter().position(|&b| b == 0).unwrap_or(16);
++        core::str::from_utf8(&self.comm[..len]).unwrap_or("?")
++    }
++}
++
++impl kernel::fmt::Display for Owner {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        write!(f, "{}[{}]", self.comm(), self.tgid)
++    }
++}
++
++/// An optional [`Owner`] for logs: `-` when nothing is published.
++pub(crate) struct OwnerOf(pub(crate) Option<Owner>);
++
++impl kernel::fmt::Display for OwnerOf {
++    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
++        match &self.0 {
++            Some(owner) => kernel::fmt::Display::fmt(owner, f),
++            None => f.write_str("-"),
++        }
++    }
++}
++
+ /// A job as the engine sees it.
+ #[pin_data]
+ pub(crate) struct Job {
+     /// Submission ID (debugging).
+     pub(crate) id: u64,
++    /// The submitting process.
++    pub(crate) owner: Owner,
+     /// The submitting queue (priority, service turn, horizon history).
+     pub(crate) queue: Arc<QueueState>,
+     /// The job's VM and status.
+@@ -82,6 +135,7 @@ pub(crate) fn new(
+         Arc::pin_init(
+             pin_init!(Self {
+                 id,
++                owner: Owner::current(),
+                 queue,
+                 vm,
+                 context: AtomicU32::new(0),
+diff --git i/drivers/gpu/drm/asahi/g15/poll.rs w/drivers/gpu/drm/asahi/g15/poll.rs
+index 67ec21405c6a..bfa34c82f07c 100644
+--- i/drivers/gpu/drm/asahi/g15/poll.rs
++++ w/drivers/gpu/drm/asahi/g15/poll.rs
+@@ -29,6 +29,7 @@
+ };
+ 
+ use super::channel::Channel;
++use super::job::OwnerOf;
+ use super::engine::{complete, now_ns, rmb, Flight, Lap};
+ use super::fw::graph::qstate;
+ use super::hw::sizes;
+@@ -628,9 +629,10 @@ pub(crate) fn report(&self, what: &str) {
+ 
+         dev_info!(
+             self.graph.dev.as_ref(),
+-            "G15: {}: ctx={} prefixes={} n={} target={:#x} user={:#x} fw={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
++            "G15: {}: ctx={} owner={} prefixes={} n={} target={:#x} user={:#x} fw={:#x} done={} read={} write={} head={} ch={}/{} events={}/{} errors={} busy={} fault={:#x} {}ms\n",
+             what,
+             f.map_or(0, |f| f.job.slot()),
++            OwnerOf(f.map(|f| f.job.owner)),
+             e.flights.len(),
+             e.ordinal,
+             e.target,
+@@ -683,6 +685,7 @@ pub(crate) fn write_stats(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         let s = &self.engine.stats;
+         let slots = &self.slots.stats;
+         let (recoveries, hang_kills) = self.recovery_counts();
++        let r = &self.recovery;
+         let us = |ns: u64| ns / 1000;
+ 
+         for (e, name) in ["compute", "render", "mixed"].iter().enumerate() {
+@@ -712,6 +715,11 @@ pub(crate) fn write_stats(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+             "jobs {} job_cmds {} job_max {} early {} recoveries {} hang_kills {} clustered {}",
+             s.jobs, s.job_cmds, s.job_max, s.early, recoveries, hang_kills, s.clustered
+         )?;
++        writeln!(
++            f,
++            "failstops {} halt_timeouts {} resume_timeouts {} drain_timeouts {}",
++            r.failstops, r.halt_timeouts, r.resume_timeouts, r.drain_timeouts
++        )?;
+         writeln!(
+             f,
+             "ct_sync {} slot_sync {} starved_us {} prep_us {} grouped {} pass_sync {}",
+diff --git i/drivers/gpu/drm/asahi/g15/recovery.rs w/drivers/gpu/drm/asahi/g15/recovery.rs
+index e03b0d6661f9..54a222b05cbe 100644
+--- i/drivers/gpu/drm/asahi/g15/recovery.rs
++++ w/drivers/gpu/drm/asahi/g15/recovery.rs
+@@ -59,7 +59,7 @@
+ use super::fw::channels::{devctl, DevCtl, RING_SLOTS};
+ use super::fw::initdata::{control, globals};
+ use super::hw::{sizes, tuning};
+-use super::job::{Completions, Job};
++use super::job::{Completions, Job, OwnerOf};
+ use super::{params, Firmware};
+ 
+ static_assert!(logic::COMPUTE_KILL == globals::COMPUTE_KILL);
+@@ -138,6 +138,12 @@ pub(crate) struct Recovery {
+     /// Statistics (debugfs keys `recoveries`, `hang_kills`).
+     pub(crate) recoveries: u64,
+     pub(crate) hang_kills: u64,
++    /// Statistics (debugfs line `failstops ...`): fail-stops, and handshakes that ended
++    /// because the firmware did not halt, did not consume resume, or did not drain.
++    pub(crate) failstops: u64,
++    pub(crate) halt_timeouts: u64,
++    pub(crate) resume_timeouts: u64,
++    pub(crate) drain_timeouts: u64,
+ }
+ 
+ impl Recovery {
+@@ -154,6 +160,10 @@ pub(crate) fn new() -> Self {
+             failed: None,
+             recoveries: 0,
+             hang_kills: 0,
++            failstops: 0,
++            halt_timeouts: 0,
++            resume_timeouts: 0,
++            drain_timeouts: 0,
+         }
+     }
+ 
+@@ -225,6 +235,7 @@ pub(crate) fn retire_outcome(&mut self) -> Result {
+             flight.doomed = true;
+         }
+         let ctx = self.engine.flights.first().map_or(0, |f| f.job.slot());
++        let owner = OwnerOf(self.engine.flights.first().map(|f| f.job.owner));
+         let kind = if offset == logic::FRAGMENT_KILL {
+             "fragment"
+         } else {
+@@ -232,8 +243,9 @@ pub(crate) fn retire_outcome(&mut self) -> Result {
+         };
+         dev_warn!(
+             self.dev(),
+-            "hung submission of ctx {} ended by the firmware's {} request\n",
++            "hung submission of ctx {} ({}) ended by the firmware's {} request\n",
+             ctx,
++            owner,
+             kind
+         );
+         Err(ETIMEDOUT)
+@@ -282,11 +294,13 @@ pub(crate) fn check_hangs(&mut self, done: &mut Completions) -> Result {
+             self.report("compute hang");
+         }
+         let ctx = self.engine.flights.first().map_or(0, |f| f.job.slot());
++        let owner = OwnerOf(self.engine.flights.first().map(|f| f.job.owner));
+         if decision.class0_hang {
+             dev_warn!(
+                 self.dev(),
+-                "class-0 compute hang of ctx {} (not preemptible): failing\n",
+-                ctx
++                "class-0 compute hang of ctx {} ({}) (not preemptible): failing\n",
++                ctx,
++                owner
+             );
+             // Take the fail-stop branch.
+             self.recovery.deadline_ns = logic::EXPIRED;
+@@ -298,8 +312,9 @@ pub(crate) fn check_hangs(&mut self, done: &mut Completions) -> Result {
+                 // event: ask the firmware to end it; publication stays frozen.
+                 dev_warn!(
+                     self.dev(),
+-                    "compute of ctx {} made no progress for {} ms: asking the firmware to end it\n",
++                    "compute of ctx {} ({}) made no progress for {} ms: asking the firmware to end it\n",
+                     ctx,
++                    owner,
+                     params::compute_deadline_ms()
+                 );
+                 let _ = self.kill_arm(logic::COMPUTE_KILL);
+@@ -324,6 +339,7 @@ pub(crate) fn check_hangs(&mut self, done: &mut Completions) -> Result {
+     fn fail_or_recover(&mut self, recover: bool, fault: bool, done: &mut Completions) -> Result {
+         let flight = !self.engine.flights.is_empty();
+         let ctx = self.engine.flights.first().map_or(0, |f| f.job.slot());
++        let owner = OwnerOf(self.engine.flights.first().map(|f| f.job.owner));
+         self.report(if flight {
+             "prefix FAILED"
+         } else {
+@@ -344,8 +360,9 @@ fn fail_or_recover(&mut self, recover: bool, fault: bool, done: &mut Completions
+                 }
+                 dev_warn!(
+                     self.dev(),
+-                    "recovered: ctx {} submission failed with {}\n",
++                    "recovered: ctx {} ({}) submission failed with {}\n",
+                     ctx,
++                    owner,
+                     error.to_errno()
+                 );
+                 // The failing client's VM is lost; other clients continue.
+@@ -374,6 +391,13 @@ pub(crate) fn fail_stop(&mut self, error: Error, done: &mut Completions) {
+         let _ = self.preempt_disarm();
+         if self.recovery.failed.is_none() {
+             self.recovery.failed = Some(error);
++            self.recovery.failstops += 1;
++            dev_err!(
++                self.dev(),
++                "fail-stop: oldest published ctx {} ({})\n",
++                self.engine.flights.first().map_or(0, |f| f.job.slot()),
++                OwnerOf(self.engine.flights.first().map(|f| f.job.owner))
++            );
+         }
+         // Published and uncertain: never release their owners.
+         self.fail_flights(error, done);
+@@ -634,12 +658,14 @@ fn handshake(&mut self) -> Result<bool> {
+         }
+         if self.control_r32(control::HALTED)? != 1 || self.transport_error().is_some() {
+             dev_err!(self.dev(), "recovery: firmware did not halt ({} ms)\n", t);
++            self.recovery.halt_timeouts += 1;
+             return Ok(false);
+         }
+         self.recover_snapshot("halted");
+         let (resumed, t) = self.acknowledge_halt()?;
+         if !resumed || self.transport_error().is_some() {
+             dev_err!(self.dev(), "recovery: resume not consumed ({} ms)\n", t);
++            self.recovery.resume_timeouts += 1;
+             return Ok(false);
+         }
+         // The firmware clears resume before finishing: wait for the queues to drain. Work of
+@@ -661,6 +687,7 @@ fn handshake(&mut self) -> Result<bool> {
+                         self.dev(),
+                         "recovery: resume after a further halt not consumed\n"
+                     );
++                    self.recovery.resume_timeouts += 1;
+                     return Ok(false);
+                 }
+                 // Restart the drain wait, counting this poll.
+@@ -681,6 +708,7 @@ fn handshake(&mut self) -> Result<bool> {
+                 "recovery: failed prefix not drained ({} ms)\n",
+                 t
+             );
++            self.recovery.drain_timeouts += 1;
+             return Ok(false);
+         }
+         Ok(true)

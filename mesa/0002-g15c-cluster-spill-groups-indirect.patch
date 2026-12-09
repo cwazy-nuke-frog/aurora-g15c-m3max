@@ -1,0 +1,553 @@
+diff --git i/src/asahi/clc/asahi_clc.c w/src/asahi/clc/asahi_clc.c
+index 61fb4f81c7c..53d4644e899 100644
+--- i/src/asahi/clc/asahi_clc.c
++++ w/src/asahi/clc/asahi_clc.c
+@@ -419,6 +419,9 @@ target_supports_program(const char *target, const nir_function *func)
+           !strcmp(func->name, "libagx_copy_uchar") ||
+           !strcmp(func->name, "libagx_copy_uint4") ||
+           !strcmp(func->name, "libagx_fill") ||
++          /* The G15C cluster-spill launch: libagx_fill's shape behind a
++           * branch the driver never takes (it passes value 0). */
++          !strcmp(func->name, "libagx_g15c_cluster_spill") ||
+           !strcmp(func->name, "libagx_copy_xfb_counters") ||
+           !strcmp(func->name, "libagx_increment_ia") ||
+           !strcmp(func->name, "libagx_increment_ia_restart") ||
+diff --git i/src/asahi/lib/agx3_compute_program_core.c w/src/asahi/lib/agx3_compute_program_core.c
+index c63b1336558..21f7301fcaa 100644
+--- i/src/asahi/lib/agx3_compute_program_core.c
++++ w/src/asahi/lib/agx3_compute_program_core.c
+@@ -235,6 +235,62 @@ agx3_g17p_native_compute_launch_pack(
+    return true;
+ }
+ 
++/* Whether a direct grid has enough threadgroups to span G15C clusters. */
++static bool
++agx3_direct_grid_known_wide(const struct agx3_compute_direct_grid *grid)
++{
++   uint64_t groups = 1;
++   for (unsigned axis = 0; axis < 3; ++axis) {
++      const uint32_t local = grid->local_size[axis];
++      if (!local)
++         return false;
++      groups *= grid->source == AGX3_CDM_DIRECT_GRID_THREADGROUP_COUNTS
++                   ? grid->size[axis]
++                   : ((uint64_t)grid->size[axis] + local - 1) / local;
++   }
++   return groups >= AGX3_G15C_CLUSTER_SPILL_KNOWN_WIDE;
++}
++
++/* Bytes of the G15C cluster-spill launch that goes ahead of a launch of
++ * program (see agx3_g15c_cluster_spill): 0 or one direct launch record.
++ * local_threads is the launch's threadgroup size, 0 when the GPU reads it. */
++static size_t
++agx3_g15c_spill_size(const struct agx3_compute_program *program,
++                     bool known_wide, uint64_t local_threads)
++{
++   return program && program->g15c_spill && !known_wide &&
++                local_threads <= AGX3_G15C_CLUSTER_SPILL_MAX_LOCAL &&
++                agx3_g15c_cluster_spill(program->chip)
++             ? AGX3_CDM_DIRECT_LAUNCH_SIZE
++             : 0;
++}
++
++static bool
++agx3_g17p_native_compute_launch_pack(
++   const struct agx3_compute_program *program,
++   const struct agx3_compute_direct_grid *grid,
++   uint8_t packed[AGX3_CDM_DIRECT_LAUNCH_SIZE]);
++
++/* The spill launch itself: AGX3_G15C_CLUSTER_SPILL_GROUPS one-invocation
++ * threadgroups of the no-op program, with no barrier after it. */
++static bool
++agx3_g15c_spill_pack(const struct agx3_compute_program *program,
++                     uint8_t packed[AGX3_CDM_DIRECT_LAUNCH_SIZE])
++{
++   const struct agx3_compute_program *spill = program->g15c_spill;
++   if (!spill || spill->g15c_spill || spill->chip != program->chip ||
++       !spill->g17p_native_compute_live_bound)
++      return false;
++
++   const struct agx3_compute_direct_grid grid = {
++      .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
++      .size = {AGX3_G15C_CLUSTER_SPILL_GROUPS, 1, 1},
++      .local_size = {1, 1, 1},
++      .dimensions = 1,
++   };
++   return agx3_g17p_native_compute_launch_pack(spill, &grid, packed);
++}
++
+ bool
+ agx3_g17p_native_compute_dispatch_append_with_barrier(
+    const struct agx3_compute_program *program,
+@@ -244,14 +300,23 @@ agx3_g17p_native_compute_dispatch_append_with_barrier(
+ {
+    if (!program || !grid || !sink ||
+        (sink->capacity != 0 && !sink->data) || sink->length > sink->capacity ||
+-       AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE >
+-          sink->capacity - sink->length ||
+        !agx_chip_native_agx3(program->chip) ||
+        !program->g17p_native_compute_live_bound)
+       return false;
+ 
+-   uint8_t staged[AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE];
+-   if (!agx3_g17p_native_compute_launch_pack(program, grid, staged))
++   const size_t spill =
++      agx3_g15c_spill_size(program, agx3_direct_grid_known_wide(grid),
++                           (uint64_t)grid->local_size[0] *
++                              grid->local_size[1] * grid->local_size[2]);
++   if (spill + AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE >
++       sink->capacity - sink->length)
++      return false;
++
++   uint8_t staged[AGX3_CDM_DIRECT_LAUNCH_SIZE +
++                  AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE];
++   if (spill && !agx3_g15c_spill_pack(program, staged))
++      return false;
++   if (!agx3_g17p_native_compute_launch_pack(program, grid, staged + spill))
+       return false;
+ 
+    /* A strong tail is a cache flush; publish it the way the chip's own
+@@ -263,11 +328,12 @@ agx3_g17p_native_compute_dispatch_append_with_barrier(
+                          agx_chip_cdm_wide_visibility(program->chip),
+    };
+    if (!agx3_cdm_barrier_pack(&barrier,
+-                              staged + AGX3_CDM_DIRECT_LAUNCH_SIZE))
++                              staged + spill + AGX3_CDM_DIRECT_LAUNCH_SIZE))
+       return false;
+ 
+-   memcpy(sink->data + sink->length, staged, sizeof(staged));
+-   sink->length += sizeof(staged);
++   const size_t length = spill + AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE;
++   memcpy(sink->data + sink->length, staged, length);
++   sink->length += length;
+    return true;
+ }
+ 
+@@ -392,6 +458,69 @@ agx3_g17g_native_indirect_append(const struct agx3_compute_program *program,
+    return true;
+ }
+ 
++/* The nine-word groups-mode indirect launch on native G15: three threadgroup
++ * counts read at groups_va (a VkDispatchIndirectCommand) and the local size
++ * in the record (the AGX3_CDM_INDIRECT_LAUNCH_36 word order, mode 1 like
++ * AGX2's "indirect global"). No grid helper runs. On a J516M (G15C) this
++ * dispatched every shape tried exactly, 1 to 4194304 threadgroups, 3-D grids
++ * and zero counts, where the helper + mode-2 pair hung the GPU past ten
++ * threadgroups. */
++bool
++agx3_g15_native_indirect_groups_launch_append(
++   const struct agx3_compute_program *program, uint64_t groups_va,
++   const uint32_t local_size[3], uint8_t barrier_flags,
++   struct agx3_compute_dispatch_sink *sink)
++{
++   uint8_t staged[AGX3_CDM_DIRECT_LAUNCH_SIZE +
++                  AGX3_G17G_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE +
++                  AGX3_CDM_BARRIER_SIZE] = {0};
++   const size_t spill = agx3_g15c_spill_size(
++      program, false,
++      local_size ? (uint64_t)local_size[0] * local_size[1] * local_size[2]
++                 : 0);
++   const size_t launch = AGX3_G17G_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE;
++   if (!program || !local_size || !agx_chip_native_g15(program->chip) ||
++       !program->g17p_native_compute_live_bound || !program->program_va ||
++       program->program_va > UINT64_C(0xffffffffffff) ||
++       (program->program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
++       !groups_va || groups_va >= (UINT64_C(1) << 48) || (groups_va & 3) != 0 ||
++       program->launch_template.word0 >= (UINT32_C(1) << 27) ||
++       program->launch_template.word1 >= (UINT32_C(1) << 22) || !sink ||
++       !sink->data || sink->length > sink->capacity ||
++       spill + launch + AGX3_CDM_BARRIER_SIZE > sink->capacity - sink->length)
++      return false;
++
++   if (spill && !agx3_g15c_spill_pack(program, staged))
++      return false;
++   uint8_t *record = staged + spill;
++   agx3_cmdstream_store_le32(record, program->launch_template.word0 |
++                                        AGX3_G17G_NATIVE_INDIRECT_GROUPS_MODE);
++   agx3_cmdstream_store_le32(
++      record + 4, (uint32_t)(((program->program_va >> 38) & 0x3ff) << 22) |
++                     program->launch_template.word1);
++   agx3_g17p_store_native_program_pointer(record + 8, program->program_va);
++   agx3_cmdstream_store_le32(record + 16, (uint32_t)(groups_va >> 32));
++   agx3_cmdstream_store_le32(record + 20, (uint32_t)groups_va);
++   for (unsigned axis = 0; axis < 3; ++axis) {
++      if (!local_size[axis] || local_size[axis] > 0x7ff)
++         return false;
++      agx3_cmdstream_store_le32(record + 24 + axis * 4, local_size[axis]);
++   }
++
++   const struct agx3_cdm_barrier_info barrier = {
++      .chip = program->chip,
++      .flags = barrier_flags,
++      .wide_visibility = barrier_flags == 0x5 &&
++                         agx_chip_cdm_wide_visibility(program->chip),
++   };
++   if (!agx3_cdm_barrier_pack(&barrier, record + launch))
++      return false;
++   const size_t length = spill + launch + AGX3_CDM_BARRIER_SIZE;
++   memcpy(sink->data + sink->length, staged, length);
++   sink->length += length;
++   return true;
++}
++
+ bool
+ agx3_g17g_native_indirect_compute_launch_append(
+    const struct agx3_compute_program *program, uint64_t grid_va,
+@@ -502,13 +631,19 @@ agx3_g17p_native_indirect_compute_launch_append(
+    const struct agx3_compute_program *program, uint64_t geometry_va,
+    uint8_t barrier_flags, struct agx3_compute_dispatch_sink *sink)
+ {
++   const size_t spill = agx3_g15c_spill_size(program, false, 0);
+    if (!sink || (sink->capacity != 0 && !sink->data) ||
+        sink->length > sink->capacity ||
+-       AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE > sink->capacity - sink->length)
++       spill + AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE >
++          sink->capacity - sink->length)
+       return false;
+ 
+-   uint8_t staged[AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE];
+-   if (!agx3_g17p_native_indirect_launch_pack(program, geometry_va, staged))
++   uint8_t staged[AGX3_CDM_DIRECT_LAUNCH_SIZE +
++                  AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE];
++   if (spill && !agx3_g15c_spill_pack(program, staged))
++      return false;
++   if (!agx3_g17p_native_indirect_launch_pack(program, geometry_va,
++                                              staged + spill))
+       return false;
+ 
+    /* A strong tail is a cache flush, as for the direct launch. */
+@@ -518,12 +653,13 @@ agx3_g17p_native_indirect_compute_launch_append(
+       .wide_visibility = barrier_flags == 0x5 &&
+                          agx_chip_cdm_wide_visibility(program->chip),
+    };
+-   if (!agx3_cdm_barrier_pack(&barrier,
+-                              staged + AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE))
++   if (!agx3_cdm_barrier_pack(
++          &barrier, staged + spill + AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE))
+       return false;
+ 
+-   memcpy(sink->data + sink->length, staged, sizeof(staged));
+-   sink->length += sizeof(staged);
++   const size_t length = spill + AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE;
++   memcpy(sink->data + sink->length, staged, length);
++   sink->length += length;
+    return true;
+ }
+ 
+@@ -535,7 +671,9 @@ agx3_g17p_native_indirect_compute_dispatch_append(
+ {
+    if (!program || !dispatch || !dispatch->helper_program || !sink ||
+        (sink->capacity != 0 && !sink->data) || sink->length > sink->capacity ||
+-       agx3_native_indirect_compute_dispatch_size(program->chip) >
++       agx3_native_indirect_compute_dispatch_size(program->chip) +
++             agx3_g15c_spill_size(dispatch->helper_program, false, 1) +
++             agx3_g15c_spill_size(program, false, 0) >
+           sink->capacity - sink->length ||
+        !agx_chip_native_indirect_compute(program->chip) ||
+        !program->g17p_native_compute_live_bound || program->program_va == 0 ||
+@@ -569,13 +707,20 @@ agx3_g17p_native_indirect_compute_dispatch_append(
+ 
+    /* Where the CDM's geometry fetch is not ordered after the helper's stores
+     * by the launch tail alone, flush between the two records the way a
+-    * strong dependency inside the stream is published. */
++    * strong dependency inside the stream is published. On a G15C with the
++    * cluster spill, the flush replaces the helper's weak tail rather than
++    * following it, so no barrier comes without a launch before it (see
++    * agx3_g15c_cluster_spill). */
+    if (agx_chip_indirect_geometry_flush(program->chip)) {
+       const struct agx3_cdm_barrier_info flush = {
+          .chip = program->chip,
+          .flags = 0x5,
+          .wide_visibility = agx_chip_cdm_wide_visibility(program->chip),
+       };
++      const bool replace_tail =
++         agx3_g15c_spill_size(dispatch->helper_program, false, 1) != 0;
++      if (replace_tail)
++         helper_sink.length -= AGX3_CDM_BARRIER_SIZE;
+       if (!agx3_cdm_barrier_pack(&flush, staged + helper_sink.length))
+          return false;
+       helper_sink.length += AGX3_CDM_BARRIER_SIZE;
+@@ -589,7 +734,11 @@ agx3_g17p_native_indirect_compute_dispatch_append(
+       return false;
+ 
+    assert(helper_sink.length ==
+-          agx3_native_indirect_compute_dispatch_size(program->chip));
++          agx3_native_indirect_compute_dispatch_size(program->chip) +
++             (agx3_g15c_spill_size(dispatch->helper_program, false, 1)
++                 ? AGX3_CDM_DIRECT_LAUNCH_SIZE - AGX3_CDM_BARRIER_SIZE
++                 : 0) +
++             agx3_g15c_spill_size(program, false, 0));
+    memcpy(sink->data + sink->length, staged, helper_sink.length);
+    sink->length += helper_sink.length;
+    return true;
+diff --git i/src/asahi/lib/agx3_compute_program_core.h w/src/asahi/lib/agx3_compute_program_core.h
+index 0d21c32c9aa..e82903963c7 100644
+--- i/src/asahi/lib/agx3_compute_program_core.h
++++ w/src/asahi/lib/agx3_compute_program_core.h
+@@ -79,8 +79,50 @@ struct agx3_compute_program {
+     * research composers and the zero-relocation witness out of a command
+     * stream even when their launch metadata is otherwise encodable. */
+    bool g17s_minimal_live_admitted;
++
++   /* G15C: the no-op program launched ahead of this one when this launch may
++    * stay in one cluster (agx3_g15c_cluster_spill). NULL for none, and always
++    * NULL in the spill program itself. Owned by the command buffer. */
++   const struct agx3_compute_program *g15c_spill;
+ };
+ 
++/*
++ * G15C (M3 Max) CDM cluster rule, measured on a J516M (T6034, 30 cores in
++ * four ten-slot clusters): when every launch since the previous CDM barrier
++ * record ran in one cluster (at most ten threadgroups), that barrier hangs
++ * the next launch that needs a second cluster, whatever the barrier word
++ * (0x60000160, 0x60001560, 0x600201fe and 0x600215fe all do). A single launch
++ * reaching a second cluster anywhere before the barrier avoids it, and so
++ * does no barrier at all. Examples that hang: a fill or a one-group setup
++ * kernel, a barrier, then a 1000-group dispatch; the indirect grid helper
++ * (one invocation), its geometry flush, then an indirect launch of more than
++ * ten threadgroups.
++ *
++ * So on G15C every launch that is not known to span clusters is preceded,
++ * with no barrier between them, by a no-op launch of
++ * AGX3_G15C_CLUSTER_SPILL_GROUPS one-invocation threadgroups. Each run of
++ * launches between two barriers then reaches every cluster.
++ */
++#define AGX3_G15C_CLUSTER_SPILL_GROUPS 64u
++/* A direct launch of at least this many threadgroups spans clusters: more
++ * than the 40 core slots of the largest G15C. */
++#define AGX3_G15C_CLUSTER_SPILL_KNOWN_WIDE 41u
++/* Threadgroups larger than this get no spill. Threadgroups of more than 768
++ * invocations can hang G15C when other threadgroups run beside them (open:
++ * 12 or more 1024-invocation threadgroups hang intermittently on their own),
++ * and with the spill beside it even four of 1014 hang every time
++ * (dEQP-VK.compute.pipeline.zero_initialize_workgroup_memory.
++ * max_workgroup_memory.4). Such a launch keeps the unspilled behaviour: it
++ * hangs only if a barrier and then a launch spanning clusters follow it with
++ * no other launch spanning clusters before the barrier. */
++#define AGX3_G15C_CLUSTER_SPILL_MAX_LOCAL 768u
++
++static inline bool
++agx3_g15c_cluster_spill(enum agx_chip chip)
++{
++   return chip == AGX_CHIP_G15C;
++}
++
+ /* Caller-owned CPU mapping of one GPU allocation.  Apple writes the dynamic
+  * state-loader program at a 64-byte-aligned mapped address, then puts that
+  * mapping's corresponding GPU address into the CDM launch in 64-byte units.
+@@ -111,7 +153,8 @@ struct agx3_compute_program_upload {
+ /* The pair plus the flush agx_chip_indirect_geometry_flush() places between
+  * the helper and the launch. */
+ #define AGX3_NATIVE_INDIRECT_COMPUTE_DISPATCH_MAX_SIZE \
+-   (AGX3_G17P_NATIVE_INDIRECT_COMPUTE_DISPATCH_SIZE + 4u)
++   (AGX3_G17P_NATIVE_INDIRECT_COMPUTE_DISPATCH_SIZE + 4u + \
++    2u * AGX3_CDM_DIRECT_LAUNCH_SIZE)
+ 
+ static inline size_t
+ agx3_native_indirect_compute_dispatch_size(enum agx_chip chip)
+@@ -183,6 +226,11 @@ bool agx3_g17g_native_indirect_groups_compute_launch_append(
+    const uint32_t local_size[3], uint8_t barrier_flags,
+    struct agx3_compute_dispatch_sink *sink);
+ 
++bool agx3_g15_native_indirect_groups_launch_append(
++   const struct agx3_compute_program *program, uint64_t groups_va,
++   const uint32_t local_size[3], uint8_t barrier_flags,
++   struct agx3_compute_dispatch_sink *sink);
++
+ /* Bind a successfully composed runtime Ioto program to its native direct CDM
+  * launch state.  No bytes are generated here. */
+ bool agx3_g17p_native_compute_program_bind(
+diff --git i/src/asahi/libagx/helper.cl w/src/asahi/libagx/helper.cl
+index 77643639fab..d72ec71e193 100644
+--- i/src/asahi/libagx/helper.cl
++++ w/src/asahi/libagx/helper.cl
+@@ -92,3 +92,17 @@ libagx_helper(void)
+       }
+    }
+ }
++
++/*
++ * The G15C cluster-spill launch (agx3_g15c_cluster_spill() in
++ * asahi/lib/agx3_compute_program_core.h): a launch of many one-invocation
++ * threadgroups that does no work. The driver always passes value 0, so
++ * nothing is stored; the guarded store only keeps the kernel from compiling
++ * to nothing.
++ */
++KERNEL(1)
++libagx_g15c_cluster_spill(global uint32_t *address, uint32_t value)
++{
++   if (value)
++      address[cl_global_id.x] = value;
++}
+diff --git i/src/asahi/vulkan/hk_cmd_buffer.c w/src/asahi/vulkan/hk_cmd_buffer.c
+index a1a890b29d0..4edf2cc0282 100644
+--- i/src/asahi/vulkan/hk_cmd_buffer.c
++++ w/src/asahi/vulkan/hk_cmd_buffer.c
+@@ -467,6 +467,9 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
+    cmd->current_cs.post_gfx = NULL;
+    cmd->current_cs.pre_gfx = NULL;
+ 
++   cmd->g15c_spill.valid = false;
++   cmd->g15c_spill.building = false;
++
+    assert(!cmd->in_meta);
+    assert(!cmd->conditional_meta);
+    cmd->geom_index_buffer = 0;
+diff --git i/src/asahi/vulkan/hk_cmd_buffer.h w/src/asahi/vulkan/hk_cmd_buffer.h
+index 57018111ecc..a6cc889c6f3 100644
+--- i/src/asahi/vulkan/hk_cmd_buffer.h
++++ w/src/asahi/vulkan/hk_cmd_buffer.h
+@@ -1743,6 +1743,16 @@ struct hk_ioto_arena {
+ struct hk_cmd_buffer {
+    struct vk_command_buffer vk;
+ 
++   /* G15C cluster spill (agx3_g15c_cluster_spill()): the no-op program that
++    * native launches of this recording put ahead of themselves, built on
++    * first use and dropped by hk_reset_cmd_buffer() with the memory it lives
++    * in. building keeps the spill program's own build from asking for it. */
++   struct {
++      struct agx3_compute_program program;
++      bool valid;
++      bool building;
++   } g15c_spill;
++
+    /* Frame anatomy profiler only: API pipeline barriers recorded since the
+     * last stream was created (see hk_cs::anatomy_api_barriers). */
+    struct {
+diff --git i/src/asahi/vulkan/hk_cmd_dispatch.c w/src/asahi/vulkan/hk_cmd_dispatch.c
+index 711680f06c4..e90fc65ff03 100644
+--- i/src/asahi/vulkan/hk_cmd_dispatch.c
++++ w/src/asahi/vulkan/hk_cmd_dispatch.c
+@@ -400,6 +400,9 @@ hk_g17p_loader_get(struct hk_device *dev, void **head,
+    }
+ }
+ 
++static const struct agx3_compute_program *
++hk_cmd_g15c_spill(struct hk_cmd_buffer *cmd, uint64_t program_va);
++
+ /* Copy the loader into the command buffer with ranges' addresses. */
+ static bool
+ hk_g17p_loader_emit(struct hk_cmd_buffer *cmd, const struct hk_g17p_loader *l,
+@@ -424,6 +427,7 @@ hk_g17p_loader_emit(struct hk_cmd_buffer *cmd, const struct hk_g17p_loader *l,
+       .launch = l->launch,
+    };
+    out->launch.program_va = va;
++   out->launch.g15c_spill = hk_cmd_g15c_spill(cmd, va);
+    return true;
+ }
+ 
+@@ -1332,6 +1336,22 @@ hk_g17p_append_indirect_launch(
+    struct agx3_compute_dispatch_sink *sink)
+ {
+    struct hk_device *dev = hk_cmd_buffer_device(cmd);
++
++   /* On native G15, an indirect-global grid (threadgroup counts, fixed
++    * local size) launches in groups mode, which reads the counts itself:
++    * no helper, no geometry block and no flush between them. A sparse grid
++    * keeps the residency-checking helper. */
++   if (agx_chip_native_g15(dev->dev.chip) &&
++       grid.mode == AGX_CDM_MODE_INDIRECT_GLOBAL && !sparse_map_addr) {
++      const uint32_t local[3] = {local_size.x, local_size.y, local_size.z};
++      if (!agx3_g15_native_indirect_groups_launch_append(
++             &program->launch, grid.ptr, local, 0, sink)) {
++         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
++         return false;
++      }
++      return true;
++   }
++
+    struct hk_shader *helper_s =
+       hk_g17p_indirect_helper(dev, grid, sparse_map_addr);
+ 
+@@ -1490,6 +1510,55 @@ hk_g17p_get_precomp_program(struct hk_cmd_buffer *cmd,
+    return true;
+ }
+ 
++/* The kernel's CDM gate (g15/gate.rs) checks a launch's program page unless
++ * it is the page the previous launch used. A spill on another page than the
++ * program it precedes would double the checks of a stream and send streams
++ * of many launches (1024 tessellated draws) past the gate's page budget. */
++#define HK_G15C_SPILL_PAGE_SHIFT 14
++
++/*
++ * The G15C cluster-spill program of this recording (see
++ * agx3_g15c_cluster_spill()), or NULL where the chip needs none. Every native
++ * program reference built here carries it, and the launch packers put a
++ * no-op launch of it ahead of any launch that may stay in one cluster.
++ * program_va is the program it will precede: the spill is rebuilt when it
++ * sits on another page, and being reserved right after that program it
++ * then shares its page.
++ */
++static const struct agx3_compute_program *
++hk_cmd_g15c_spill(struct hk_cmd_buffer *cmd, uint64_t program_va)
++{
++   struct hk_device *dev = hk_cmd_buffer_device(cmd);
++   if (!agx3_g15c_cluster_spill(dev->dev.chip) || cmd->g15c_spill.building)
++      return NULL;
++   if (cmd->g15c_spill.valid &&
++       (cmd->g15c_spill.program.program_va >> HK_G15C_SPILL_PAGE_SHIFT) ==
++          (program_va >> HK_G15C_SPILL_PAGE_SHIFT))
++      return &cmd->g15c_spill.program;
++
++   struct agx_precompiled_shader *prog =
++      agx_get_precompiled(&dev->bg_eot, LIBAGX_G15C_CLUSTER_SPILL);
++   if (!prog) {
++      mesa_loge("no G15C cluster-spill program");
++      return NULL;
++   }
++
++   /* value 0: the kernel stores nothing. */
++   const struct libagx_g15c_cluster_spill_args args = {0};
++   struct hk_g17p_compute_program_ref ref;
++   cmd->g15c_spill.building = true;
++   const bool built = hk_g17p_get_precomp_program(
++      cmd, prog, LIBAGX_G15C_CLUSTER_SPILL, &args, sizeof(args), false, &ref);
++   cmd->g15c_spill.building = false;
++   if (!built)
++      return NULL;
++
++   cmd->g15c_spill.program = ref.launch;
++   cmd->g15c_spill.program.g15c_spill = NULL;
++   cmd->g15c_spill.valid = true;
++   return &cmd->g15c_spill.program;
++}
++
+ __attribute__((hot)) void
+ hk_dispatch_precomp_g17p(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                          enum agx_barrier barrier, enum libagx_program idx,
+diff --git i/src/asahi/vulkan/hk_physical_device.c w/src/asahi/vulkan/hk_physical_device.c
+index e5cc3da46ad..3689758a0c6 100644
+--- i/src/asahi/vulkan/hk_physical_device.c
++++ w/src/asahi/vulkan/hk_physical_device.c
+@@ -104,7 +104,7 @@ hk_shader_fma_supported(enum agx_chip chip)
+  * The ones whose CTS groups have passed on G15C (Vulkan CTS 1.4.6.2, see
+  * hk_g15_qualified) are on by default. HK_G15_QUALIFY=name[,name...] also
+  * exposes the others for qualification runs; "all" names every one.
+- * Not yet qualified: descriptor_buffer (two geometry-shader cases of
++ * Not yet qualified: sparse (binding and residency); descriptor_buffer (two geometry-shader cases of
+  * binding_model.descriptor_buffer...multiple.graphics_geom_* fail register
+  * allocation).
+  */
+@@ -1058,7 +1058,11 @@ hk_get_device_features(
+        * window is split for the RO alias exactly as AGX2 is. Sparse texture
+        * updates flush the SSTT with a HAL200 CDM record, so other native
+        * chips do not advertise it. */
+-      const bool sparse = dev->chip == AGX_CHIP_G17P;
++      /* G15 shares descriptor generation 9 (AGX_IMAGE_MODE_SPARSE) and the
++       * per-page VM_BIND path; HK_G15_QUALIFY=sparse exposes it there for
++       * qualification runs. */
++      const bool sparse = dev->chip == AGX_CHIP_G17P ||
++                          hk_g15_qualify(dev, "sparse");
+       features->shaderResourceResidency = sparse;
+       features->sparseBinding = sparse;
+       /* A memory range may back several sparse VAs, including several
+@@ -1818,7 +1822,8 @@ hk_get_device_properties(const struct agx_device *dev,
+     * the page is writable: a store or copy into an unbound page is read back
+     * afterwards, which strict residency forbids. Report it only where the
+     * driconf asks (vkd3d-proton, for tiled resources tier 2). */
+-   if (dev->chip == AGX_CHIP_G17P)
++   if (dev->chip == AGX_CHIP_G17P || dev->chip == AGX_CHIP_G15G ||
++       dev->chip == AGX_CHIP_G15S || dev->chip == AGX_CHIP_G15C)
+       properties->sparseResidencyNonResidentStrict =
+          instance->drirc.misc.sparse_strict_residency;
+ 

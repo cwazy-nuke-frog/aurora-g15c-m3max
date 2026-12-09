@@ -1,0 +1,19 @@
+#version 450
+// Soft-fault probe: access a raw GPU address. mode 0 = read two words, 1 = write 0xdeadbeef then
+// read it back. Result words: o.r[0], o.r[1] values read, o.r[7] = 0x600d when the shader ended.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer P { uint v[]; };
+layout(push_constant) uniform PC { uvec2 addr; uint mode; } pc;
+layout(std430, binding = 0) buffer Out { uint r[8]; } o;
+void main() {
+  P p = P(pc.addr);
+  if (pc.mode == 1u) {
+    p.v[0] = 0xdeadbeefu;
+    memoryBarrierBuffer();
+  }
+  o.r[0] = p.v[0];
+  o.r[1] = p.v[1];
+  o.r[7] = 0x600du;
+}

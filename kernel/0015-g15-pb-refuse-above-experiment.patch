@@ -1,0 +1,70 @@
+diff -ruN a/drivers/gpu/drm/asahi/g15/params.rs b/drivers/gpu/drm/asahi/g15/params.rs
+--- a/drivers/gpu/drm/asahi/g15/params.rs	2026-12-04 15:48:48.891703606 +0200
++++ b/drivers/gpu/drm/asahi/g15/params.rs	2026-12-04 15:48:48.870845174 +0200
+@@ -111,6 +111,9 @@
+ /// Patch 0014: the minimum time between a recovery's drain and the re-initialization
+ /// ([`super::Firmware::wait_reinit_gap`]); runtime-writable like the switches above.
+ static REINIT_GAP_US: AtomicU64 = AtomicU64::new(5_000);
++/// Patch 0015 (experiment): refuse PB growth once this many blocks are posted (0 = off, only
++/// the maximum refuses); runtime-writable like the switches above.
++static PB_REFUSE_ABOVE: AtomicU64 = AtomicU64::new(0);
+ 
+ fn parse_u64(text: &str) -> Option<u64> {
+     let text = text.trim();
+@@ -226,6 +229,16 @@
+ g15_diag_param!("g15_diag_settle_at", DIAG_SETTLE_AT, parse_points);
+ g15_diag_param!("g15_diag_late_us", DIAG_LATE_US, parse_us);
+ g15_diag_param!("g15_reinit_gap_us", REINIT_GAP_US, parse_us);
++g15_diag_param!("g15_pb_refuse_above", PB_REFUSE_ABOVE, parse_blocks);
++
++fn parse_blocks(text: &str) -> Option<u64> {
++    parse_u64(text).filter(|v| *v <= 4095)
++}
++
++/// `g15_pb_refuse_above`: 0 = off.
++pub(crate) fn pb_refuse_above() -> u32 {
++    PB_REFUSE_ABOVE.load(Ordering::Relaxed) as u32
++}
+ 
+ /// `g15_reinit_gap_us`: 0 = the re-initialization does not wait for the gap.
+ pub(crate) fn reinit_gap_us() -> u64 {
+diff -ruN a/drivers/gpu/drm/asahi/g15/pools/growth.rs b/drivers/gpu/drm/asahi/g15/pools/growth.rs
+--- a/drivers/gpu/drm/asahi/g15/pools/growth.rs	2026-12-04 15:48:48.891587328 +0200
++++ b/drivers/gpu/drm/asahi/g15/pools/growth.rs	2026-12-04 15:48:48.875455326 +0200
+@@ -266,6 +266,23 @@
+     /// finds no backed block waits: its counter is not consumed, and it is accepted again once a
+     /// chunk is backed.
+     pub(crate) fn accept(&mut self, request: &[u32; 14]) -> Answer {
++        self.accept_capped(request, 0)
++    }
++
++    /// [`Self::accept`] with a host cap (patch 0015, `g15_pb_refuse_above`): with `cap` not 0,
++    /// a request finding `cap` (clamped to initial..=max) or more blocks posted is refused
++    /// below the maximum. A refusal at the cap is always answered (it does not count towards
++    /// [`MAX_REFUSALS`]), so the firmware gets an explicit "not grown" every time.
++    pub(crate) fn accept_capped(&mut self, request: &[u32; 14], cap: u32) -> Answer {
++        let limit = if cap != 0 {
++            clamp(cap, self.initial, self.max)
++        } else {
++            self.max
++        };
++        if limit < self.max && self.posted >= limit {
++            self.next_request = request[grow_request::COUNTER].wrapping_add(1);
++            return Answer::Refuse;
++        }
+         let room = self.max - self.posted;
+         if room != 0 && self.spare() == 0 {
+             return Answer::Wait;
+diff -ruN a/drivers/gpu/drm/asahi/g15/pools.rs b/drivers/gpu/drm/asahi/g15/pools.rs
+--- a/drivers/gpu/drm/asahi/g15/pools.rs	2026-12-04 15:48:48.891865903 +0200
++++ b/drivers/gpu/drm/asahi/g15/pools.rs	2026-12-04 15:48:48.873184776 +0200
+@@ -1299,7 +1299,8 @@
+         }
+         // A grant posts only backed blocks, and every backed chunk is mapped in the VM of the
+         // flights (at its publication, or at the refill that backed it).
+-        let (first, n) = match self.pools.ledger.accept(request) {
++        let cap = super::params::pb_refuse_above();
++        let (first, n) = match self.pools.ledger.accept_capped(request, cap) {
+             Answer::Grant { first, count } => (first, count),
+             Answer::Refuse => (self.pools.ledger.posted, 0),
+             Answer::Wait => return Ok(false),

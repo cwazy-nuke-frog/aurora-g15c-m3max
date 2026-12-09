@@ -1,0 +1,21 @@
+#version 450
+// Finite busy compute for vkindirect: every invocation runs SPIN_ITERS LCG steps, then counts
+// itself. Legitimate long-running work (progress is made), unlike the hang shader.
+layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;
+layout(std430, binding = 0) buffer Out {
+  uint count;
+  uint max_x;
+  uint max_y;
+  uint max_z;
+} o;
+void main() {
+  uint h = gl_GlobalInvocationID.x;
+  for (uint i = 0u; i < 262144u; i++)
+    h = h * 1664525u + 1013904223u;
+  atomicAdd(o.count, 1u);
+  atomicMax(o.max_x, gl_GlobalInvocationID.x);
+  atomicMax(o.max_y, gl_GlobalInvocationID.y);
+  atomicMax(o.max_z, gl_GlobalInvocationID.z);
+  if (h == 0x9e3779b9u)  // keeps the loop live
+    atomicAdd(o.max_z, 0x10000u);
+}
